@@ -101,17 +101,21 @@ CERT
 }
 
 echo "==> signing $APP_DIR"
-OLD_KCS="$(security list-keychains -d user | sed 's/^[[:space:]]*"//; s/"$//')"
-restore_kcs() {
+if [ -n "${MAC_USE_SIGN_ID:-}" ]; then
+    codesign --force --deep --options runtime --timestamp --sign "$MAC_USE_SIGN_ID" "$APP_DIR"
+else
+    OLD_KCS="$(security list-keychains -d user | sed 's/^[[:space:]]*"//; s/"$//')"
+    restore_kcs() {
+        # shellcheck disable=SC2046
+        security list-keychains -d user -s $(printf '%s\n' "$OLD_KCS") >/dev/null 2>&1 || true
+    }
+    trap restore_kcs EXIT
+    ensure_local_signing_identity
     # shellcheck disable=SC2046
-    security list-keychains -d user -s $(printf '%s\n' "$OLD_KCS") >/dev/null 2>&1 || true
-}
-trap restore_kcs EXIT
-ensure_local_signing_identity
-# shellcheck disable=SC2046
-security list-keychains -d user -s $(printf '%s\n%s\n' "$OLD_KCS" "$KEYCHAIN") >/dev/null
-SIGN_SHA="$(security find-certificate -c "$IDENTITY" -Z "$KEYCHAIN" | awk '/SHA-1/{print $3; exit}')"
-codesign --force --deep --timestamp=none --keychain "$KEYCHAIN" --sign "$SIGN_SHA" "$APP_DIR"
+    security list-keychains -d user -s $(printf '%s\n%s\n' "$OLD_KCS" "$KEYCHAIN") >/dev/null
+    SIGN_SHA="$(security find-certificate -c "$IDENTITY" -Z "$KEYCHAIN" | awk '/SHA-1/{print $3; exit}')"
+    codesign --force --deep --timestamp=none --keychain "$KEYCHAIN" --sign "$SIGN_SHA" "$APP_DIR"
+fi
 codesign --verify --strict "$APP_DIR"
 echo "==> done: $APP_DIR"
 echo "    binary: $APP_DIR/Contents/MacOS/mac-use-mcp"
