@@ -30,6 +30,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
     """
 
     private let lock = NSLock()
+    private let strictBackground: Bool = ProcessInfo.processInfo.environment["MAC_USE_STRICT_BACKGROUND"] == "1"
     private var lastMapping: CaptureMapping?
     private var lastAppName: String?
     private var lastPID: pid_t?
@@ -62,6 +63,10 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                         "app": .object([
                             "type": .string("string"),
                             "description": .string("Target app name (e.g. 'Google Chrome', 'Slack'). Supports fuzzy match; defaults to frontmost app."),
+                        ]),
+                        "window_id": .object([
+                            "type": .string("integer"),
+                            "description": .string("Optional specific window_id from list_windows (important for multi-window / multi-monitor apps like Chrome)."),
                         ]),
                         "filter": .object([
                             "type": .string("string"),
@@ -194,6 +199,10 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                             "type": .string("string"),
                             "description": .string("Optional target app for background PID events / post-action reads (defaults to last observed/read app)."),
                         ]),
+                        "window_id": .object([
+                            "type": .string("integer"),
+                            "description": .string("Optional window_id to keep locked across read_ui_after / observe_after on multi-window apps."),
+                        ]),
                         "read_ui_after": .object([
                             "type": .string("boolean"),
                             "description": .string("Fast: return updated Accessibility elements after actions finish without taking a screenshot (default false)."),
@@ -242,6 +251,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
 
     private func handleListWindows(_ args: [String: JSONValue]) -> MCPToolResult {
         let filter = args["app"]?.stringValue
+        VirtualCursorOverlay.shared.pulse(label: filter.map { "Finding \($0)" } ?? "Listing windows")
         let wins = Windows.listVisible(appFilter: filter, includeOtherSpaces: true)
         let perms = Permissions.check()
         var lines: [String] = []
@@ -265,6 +275,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             )
         }
         let appQuery = args["app"]?.stringValue
+        let requestedWID = args["window_id"]?.intValue.map { CGWindowID($0) }
         let filter = args["filter"]?.stringValue
         let limit = args["max_elements"]?.intValue ?? 80
 
@@ -281,10 +292,12 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             throw NSError(domain: "MacUse", code: 3, userInfo: [NSLocalizedDescriptionKey: "No target or frontmost app found"])
         }
 
-        let winBounds = Windows.listVisible(appFilter: app.localizedName, includeOtherSpaces: true)
-            .first(where: { $0.pid == app.processIdentifier })?.bounds
-            ?? Accessibility.primaryWindowBounds(pid: app.processIdentifier)
-            ?? CGDisplayBounds(CGMainDisplayID())
+        let effectiveWID: CGWindowID? = requestedWID ?? ((currentPID() == app.processIdentifier) ? currentWindowID() : nil)
+        let (winBounds, resolvedWID) = resolveWindowBounds(pid: app.processIdentifier, appName: app.localizedName, windowID: effectiveWID)
+        VirtualCursorOverlay.shared.pulse(
+            label: "Reading \(app.localizedName ?? "UI")",
+            at: CGPoint(x: winBounds.midX, y: winBounds.minY + min(90, winBounds.height * 0.25))
+        )
         let mapping = CaptureMapping(
             originX: Double(winBounds.origin.x),
             originY: Double(winBounds.origin.y),
@@ -307,7 +320,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             mapping: mapping,
             appName: app.localizedName,
             pid: app.processIdentifier,
-            windowID: nil,
+            windowID: resolvedWID,
             indexed: indexed,
             rawEntries: rawEntries
         )
@@ -322,6 +335,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
     private func handleObserve(_ args: [String: JSONValue]) async throws -> MCPToolResult {
         let appName = args["app"]?.stringValue
         let windowID = args["window_id"]?.intValue.map { CGWindowID($0) }
+        VirtualCursorOverlay.shared.pulse(label: "Observing \(appName ?? "screen")")
         let includeElements = args["include_elements"]?.boolValue ?? true
         let annotate = args["annotate"]?.boolValue ?? true
         let grid = args["grid"]?.boolValue ?? false
@@ -450,19 +464,42 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             throw NSError(domain: "MacUse", code: 10, userInfo: [NSLocalizedDescriptionKey: "'actions' must be a non-empty array"])
         }
         let steps = try rawActions.map { try ActionStep.parse($0) }
-        let background = args["background"]?.boolValue ?? true
+        let requestedBackground = args["background"]?.boolValue ?? true
+        if strictBackground && !requestedBackground {
+            throw NSError(
+                domain: "MacUse",
+                code: 30,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Strict background mode is enabled (MAC_USE_STRICT_BACKGROUND=1): background=false is blocked so the user's real cursor and window focus are never disturbed. Report this limitation to the user instead of taking over foreground input.",
+                ]
+            )
+        }
+        let background = strictBackground ? true : requestedBackground
         var activeAppName: String? = args["app"]?.stringValue ?? currentAppName()
         var activePID: pid_t? = (args["app"]?.stringValue.flatMap { Windows.findRunningApp(named: $0)?.processIdentifier }) ?? currentPID()
+        var activeWID: CGWindowID? = args["window_id"]?.intValue.map { CGWindowID($0) } ?? currentWindowID()
 
         var logLines: [String] = []
 
         for step in steps {
             switch step {
             case .focusApp(let name):
+                if strictBackground {
+                    throw NSError(
+                        domain: "MacUse",
+                        code: 31,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "Strict background mode is enabled (MAC_USE_STRICT_BACKGROUND=1): focus_app is blocked so your active window is never stolen.",
+                        ]
+                    )
+                }
                 VirtualCursorOverlay.shared.pulse(label: "Focus \(name)")
                 let resolved = try await Windows.focusOrLaunch(appName: name)
                 activeAppName = resolved
                 activePID = Windows.findRunningApp(named: resolved)?.processIdentifier
+                activeWID = nil
                 logLines.append("focus_app \(ElementFormat.quote(resolved)) -> ok")
 
             case .openURL(let url):
@@ -524,7 +561,8 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
 
                     let before = Accessibility.readTextValue(cached.handle)
 
-                    if background && Windows.frontmostApp?.processIdentifier != cached.pid {
+                    let useBackgroundInput = strictBackground || (background && Windows.frontmostApp?.processIdentifier != cached.pid)
+                    if useBackgroundInput {
                         var enteredVia: String? = nil
                         var fieldChangedAtAll = false
 
@@ -691,7 +729,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     let targetName = cached.indexed.name ?? cached.indexed.shortRole
                     VirtualCursorOverlay.shared.move(to: pt, label: "Click \(targetName)", clickRipple: true)
 
-                    let isBackgroundTarget = background && Windows.frontmostApp?.processIdentifier != cached.pid
+                    let isBackgroundTarget = strictBackground || (background && Windows.frontmostApp?.processIdentifier != cached.pid)
 
                     // Explicit PID click requested in background (useful for Electron/web tabs that ignore AXPress).
                     if method == .pid && isBackgroundTarget {
@@ -734,7 +772,8 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     let pt = try toGlobalPoint(imageX: x, imageY: y)
                     VirtualCursorOverlay.shared.move(to: pt, label: "Click \(Int(x)),\(Int(y))", clickRipple: true)
 
-                    if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
+                    if (strictBackground || (background && Windows.frontmostApp?.processIdentifier != activePID)),
+                       let pid = activePID ?? Windows.frontmostApp?.processIdentifier {
                         if method != .pid && button == .left && count == 1,
                            let via = Accessibility.pressAtPosition(pid: pid, globalX: Double(pt.x), globalY: Double(pt.y)) {
                             logLines.append("click \(Int(x)),\(Int(y)) -> ok via \(via):hit")
@@ -773,6 +812,13 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                 logLines.append("move -> ok")
 
             case .drag(let x1, let y1, let x2, let y2):
+                if strictBackground {
+                    throw NSError(
+                        domain: "MacUse",
+                        code: 32,
+                        userInfo: [NSLocalizedDescriptionKey: "Strict background mode blocks drag because it requires moving the physical mouse."]
+                    )
+                }
                 let p1 = try toGlobalPoint(imageX: x1, imageY: y1)
                 let p2 = try toGlobalPoint(imageX: x2, imageY: y2)
                 VirtualCursorOverlay.shared.move(to: p1, label: "Drag", clickRipple: true)
@@ -801,7 +847,8 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                 } else {
                     VirtualCursorOverlay.shared.pulse(label: "Scroll")
                 }
-                if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
+                if (strictBackground || (background && Windows.frontmostApp?.processIdentifier != activePID)),
+                   let pid = activePID ?? Windows.frontmostApp?.processIdentifier {
                     try InputExecutor.postScrollToPID(pid, at: pt, dx: dx, dy: dy)
                     logLines.append("scroll (\(dx),\(dy)) -> ok via pid-event")
                 } else {
@@ -824,6 +871,9 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             if let snapshotApp {
                 obsArgs["app"] = .string(snapshotApp)
             }
+            if let activeWID {
+                obsArgs["window_id"] = .int(Int(activeWID))
+            }
             let obs = try await handleObserve(obsArgs)
             var merged: [MCPContent] = []
             if case .text(let obsText) = obs.content.first {
@@ -841,6 +891,9 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             var uiArgs: [String: JSONValue] = [:]
             if let snapshotApp {
                 uiArgs["app"] = .string(snapshotApp)
+            }
+            if let activeWID {
+                uiArgs["window_id"] = .int(Int(activeWID))
             }
             let ui = try handleReadUI(uiArgs)
             if case .text(let uiText) = ui.content.first {
@@ -885,6 +938,27 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return lastPID
+    }
+
+    private func currentWindowID() -> CGWindowID? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastWindowID
+    }
+
+    private func resolveWindowBounds(pid: pid_t, appName: String?, windowID: CGWindowID?) -> (CGRect, CGWindowID?) {
+        let visible = Windows.listVisible(appFilter: appName, includeOtherSpaces: true)
+            .filter { $0.pid == pid }
+        if let wid = windowID, let exact = visible.first(where: { $0.windowID == wid }) {
+            return (exact.bounds, exact.windowID)
+        }
+        if let first = visible.first {
+            return (first.bounds, first.windowID)
+        }
+        if let axBounds = Accessibility.primaryWindowBounds(pid: pid) {
+            return (axBounds, windowID)
+        }
+        return (CGDisplayBounds(CGMainDisplayID()), windowID)
     }
 
     private func waitForTextEntry(
@@ -943,10 +1017,8 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
         guard let app = running else {
             throw NSError(domain: "MacUse", code: 2, userInfo: [NSLocalizedDescriptionKey: "Target app not running: \(appName ?? "frontmost")"])
         }
-        let winBounds = Windows.listVisible(appFilter: app.localizedName, includeOtherSpaces: true)
-            .first(where: { $0.pid == app.processIdentifier })?.bounds
-            ?? Accessibility.primaryWindowBounds(pid: app.processIdentifier)
-            ?? CGDisplayBounds(CGMainDisplayID())
+        let effectiveWID = (currentPID() == app.processIdentifier) ? currentWindowID() : nil
+        let (winBounds, resolvedWID) = resolveWindowBounds(pid: app.processIdentifier, appName: app.localizedName, windowID: effectiveWID)
         let mapping = CaptureMapping(
             originX: Double(winBounds.origin.x),
             originY: Double(winBounds.origin.y),
@@ -957,7 +1029,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
         )
         let rawEntries = Accessibility.collect(pid: app.processIdentifier, mapping: mapping)
         let indexed = ElementFormat.select(rawEntries.map(\.raw), imageW: mapping.imageW, imageH: mapping.imageH, limit: 250)
-        storeCache(mapping: mapping, appName: app.localizedName, pid: app.processIdentifier, windowID: nil, indexed: indexed, rawEntries: rawEntries)
+        storeCache(mapping: mapping, appName: app.localizedName, pid: app.processIdentifier, windowID: resolvedWID, indexed: indexed, rawEntries: rawEntries)
         lock.lock()
         let values = Array(elementCache.values).sorted { $0.indexed.id < $1.indexed.id }
         lock.unlock()
@@ -1060,6 +1132,16 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                 domain: "MacUse",
                 code: 12,
                 userInfo: [NSLocalizedDescriptionKey: "No coordinate mapping yet. Call observe first before using pixel x, y."]
+            )
+        }
+        guard imageX >= 0, imageX <= Double(mapping.imageW), imageY >= 0, imageY <= Double(mapping.imageH) else {
+            throw NSError(
+                domain: "MacUse",
+                code: 15,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Coordinates (\(Int(imageX)), \(Int(imageY))) are outside the captured image bounds 0..\(mapping.imageW) x 0..\(mapping.imageH). Pass image pixel coordinates (or element_id / target), not global screen coordinates.",
+                ]
             )
         }
         let g = mapping.toGlobal(imageX: imageX, imageY: imageY)
