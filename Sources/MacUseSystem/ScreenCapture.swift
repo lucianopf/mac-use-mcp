@@ -33,7 +33,9 @@ public enum ScreenCapture {
             )
         }
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        // Use onScreenWindowsOnly: false so windows on other Spaces or behind full-screen apps
+        // can still be captured cleanly in background mode.
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let cappedMaxEdge = max(320, min(maxEdge, 2560))
 
         if windowID != nil || (appName != nil && !appName!.trimmingCharacters(in: .whitespaces).isEmpty) {
@@ -118,13 +120,17 @@ public enum ScreenCapture {
             guard w.windowLayer == 0, w.frame.width >= 50, w.frame.height >= 50 else { return false }
             let owner = w.owningApplication?.applicationName.lowercased() ?? ""
             let bundle = w.owningApplication?.bundleIdentifier.lowercased() ?? ""
-            return owner == needle || owner.contains(needle) || bundle.contains(needle)
+            if owner == needle || owner.contains(needle) || bundle.contains(needle) {
+                return true
+            }
+            return !owner.isEmpty && Windows.editDistance(owner, needle) <= max(1, min(2, needle.count / 3))
         }
-        // Prefer exact app name match and largest area (main browser/app window, not tiny helper/popover).
+        // Prefer exact app name match, on-screen windows, and largest area.
         let sorted = matches.sorted { a, b in
             let aExact = a.owningApplication?.applicationName.lowercased() == needle
             let bExact = b.owningApplication?.applicationName.lowercased() == needle
             if aExact != bExact { return aExact }
+            if a.isOnScreen != b.isOnScreen { return a.isOnScreen }
             return (a.frame.width * a.frame.height) > (b.frame.width * b.frame.height)
         }
         guard let best = sorted.first else {

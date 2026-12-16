@@ -26,6 +26,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreText"),
                 .linkedFramework("ImageIO"),
+                .linkedFramework("QuartzCore"),
                 .linkedFramework("ScreenCaptureKit"),
             ]
         ),

@@ -13,16 +13,19 @@ public struct CachedElement: @unchecked Sendable {
 
 public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
     public static let instructions = """
-    Fast native macOS Computer Use MCP (ScreenCaptureKit + Accessibility + CGEvent).
-    Workflow:
-    1. Use `list_windows` or `read_ui(app=...)` first when you only need to inspect apps/tabs/buttons (fast, no screenshot).
-    2. Use `observe(app=...)` to capture a specific app window (works even when covered by another window!) or omit `app` for the full screen. Elements are listed compactly as `#N role "name" @x,y`.
-    3. Use `act` with `element_id` (preferred: presses via AX directly when possible, or focuses + clicks via CGEvent) or `x, y` in the last `observe` image pixels. Pass `observe_after: true` to confirm in one round-trip.
+    Fast native macOS Computer Use MCP (ScreenCaptureKit + Accessibility + CGEvent + virtual cursor overlay).
+    Speed & Background Workflow:
+    1. Prefer `read_ui(app=...)` over `observe` whenever UI labels suffice (fast, zero image tokens, works across Spaces/background).
+    2. Use `observe(app=...)` only when you need visual layout; it captures that app's window even in background or other Spaces.
+    3. `act` defaults to `background: true` (uses direct AX press / AX value / PID events without stealing focus or hijacking the real mouse, while animating the virtual cursor).
+    4. Batch steps in a single `act` call (e.g. click + wait + type with submit=true) and prefer `read_ui_after: true` over `observe_after: true` for fast confirmation.
+    5. Only pass `background: false` or call `focus_app` if an app (e.g. an Electron/Canvas widget) ignores background input.
     """
 
     private let lock = NSLock()
     private var lastMapping: CaptureMapping?
     private var lastAppName: String?
+    private var lastPID: pid_t?
     private var lastWindowID: CGWindowID?
     private var elementCache: [Int: CachedElement] = [:]
 
@@ -32,26 +35,26 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
         [
             MCPToolDefinition(
                 name: "list_windows",
-                description: "List visible macOS apps and windows with window_id, title, bounds, and frontmost status (<20ms, no screenshot).",
+                description: "List macOS apps and windows across Spaces with window_id, title, bounds, and frontmost/on-screen status (<20ms, no screenshot).",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
                         "app": .object([
                             "type": .string("string"),
-                            "description": .string("Optional app name/title substring filter."),
+                            "description": .string("Optional app name/title filter (supports fuzzy match)."),
                         ]),
                     ]),
                 ])
             ),
             MCPToolDefinition(
                 name: "read_ui",
-                description: "Read the Accessibility UI elements of an app (or frontmost app) without taking a screenshot (<30ms). Populates #N element_ids for `act`.",
+                description: "Fast: read Accessibility UI elements of an app (works in background / other Spaces, no screenshot, <150ms). Populates #N element_ids for `act`.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
                         "app": .object([
                             "type": .string("string"),
-                            "description": .string("Target app name (e.g. 'Google Chrome', 'Slack'). Defaults to frontmost app."),
+                            "description": .string("Target app name (e.g. 'Google Chrome', 'Slack'). Supports fuzzy match; defaults to frontmost app."),
                         ]),
                         "filter": .object([
                             "type": .string("string"),
@@ -66,13 +69,13 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             ),
             MCPToolDefinition(
                 name: "observe",
-                description: "Capture a JPEG screenshot of a specific app/window (even if behind other windows) or the full display, with compact #N Accessibility elements and optional Set-of-Mark badges, pixel grid, or zoom crop.",
+                description: "Capture a JPEG screenshot of a specific app/window (works in background and across Spaces) or the full display, with compact #N Accessibility elements and optional Set-of-Mark badges, pixel grid, or zoom crop.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
                         "app": .object([
                             "type": .string("string"),
-                            "description": .string("Capture this app's main window independently (works even behind T3 Code). Omit for full display."),
+                            "description": .string("Capture this app's main window independently (works behind T3 Code / other Spaces). Omit for full display."),
                         ]),
                         "window_id": .object([
                             "type": .string("integer"),
@@ -112,13 +115,13 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             ),
             MCPToolDefinition(
                 name: "act",
-                description: "Run one or more macOS UI actions in order: click, double_click, right_click, move, drag, scroll, type, hotkey, focus_app, open_url, wait. Supports element_id (#N from observe/read_ui; uses instant direct AX press when possible) or x, y in the last observe image pixels.",
+                description: "Run one or more macOS UI actions in order: click, double_click, right_click, move, drag, scroll, type, hotkey, focus_app, open_url, wait. Defaults to background=true (AX / PID events without stealing focus, showing the virtual cursor). Prefer read_ui_after=true for fast confirmation.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
                         "actions": .object([
                             "type": .string("array"),
-                            "description": .string("Ordered list of action objects, e.g. [{\"action\":\"focus_app\",\"app\":\"Google Chrome\"}, {\"action\":\"click\",\"element_id\":12}]"),
+                            "description": .string("Ordered list of action objects, e.g. [{\"action\":\"click\",\"element_id\":12}, {\"action\":\"type\",\"text\":\"oi\",\"submit\":true}]"),
                             "items": .object([
                                 "type": .string("object"),
                                 "properties": .object([
@@ -152,17 +155,29 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                                 "required": .array([.string("action")]),
                             ]),
                         ]),
+                        "background": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Keep target app in background without stealing focus or real cursor (default true). Set false for foreground CGEvent input."),
+                        ]),
+                        "app": .object([
+                            "type": .string("string"),
+                            "description": .string("Optional target app for background PID events / post-action reads (defaults to last observed/read app)."),
+                        ]),
+                        "read_ui_after": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Fast: return updated Accessibility elements after actions finish without taking a screenshot (default false)."),
+                        ]),
                         "observe_after": .object([
                             "type": .string("boolean"),
-                            "description": .string("Return an updated observe screenshot + elements after the actions finish (default false)."),
+                            "description": .string("Return an updated observe screenshot + elements after actions finish (default false)."),
                         ]),
                         "wait_ms": .object([
                             "type": .string("integer"),
-                            "description": .string("Wait time in ms before observe_after (default 250)."),
+                            "description": .string("Wait time in ms before read_ui_after/observe_after (default 200)."),
                         ]),
                         "observe_app": .object([
                             "type": .string("string"),
-                            "description": .string("App to capture in observe_after (defaults to the last observed/focused app)."),
+                            "description": .string("App to inspect in read_ui_after/observe_after (defaults to target/focused app)."),
                         ]),
                         "annotate": .object([
                             "type": .string("boolean"),
@@ -196,15 +211,16 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
 
     private func handleListWindows(_ args: [String: JSONValue]) -> MCPToolResult {
         let filter = args["app"]?.stringValue
-        let wins = Windows.listVisible(appFilter: filter)
+        let wins = Windows.listVisible(appFilter: filter, includeOtherSpaces: true)
         let perms = Permissions.check()
         var lines: [String] = []
         lines.append("permissions: screen=\(perms.screenRecording ? "ok" : "missing") ax=\(perms.accessibility ? "ok" : "missing") | windows: \(wins.count)")
         for w in wins {
-            let front = w.isFrontmost ? " [FRONT]" : ""
+            let flags = [w.isFrontmost ? "FRONT" : nil, w.isOnScreen ? nil : "OTHER_SPACE"].compactMap { $0 }
+            let flagStr = flags.isEmpty ? "" : " [\(flags.joined(separator: ","))]"
             let title = ElementFormat.cleanText(w.title, maxLen: 60) ?? "(untitled)"
             let r = "[\(Int(w.bounds.origin.x)),\(Int(w.bounds.origin.y)),\(Int(w.bounds.width)),\(Int(w.bounds.height))]"
-            lines.append("wid=\(w.windowID) \(w.appName)\(front) \(ElementFormat.quote(title)) \(r)")
+            lines.append("wid=\(w.windowID) \(w.appName)\(flagStr) \(ElementFormat.quote(title)) \(r)")
         }
         return .text(lines.joined(separator: "\n"))
     }
@@ -234,8 +250,8 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             throw NSError(domain: "MacUse", code: 3, userInfo: [NSLocalizedDescriptionKey: "No target or frontmost app found"])
         }
 
-        // Use the app's primary visible window bounds or main screen bounds as coordinate reference.
-        let winBounds = Windows.listVisible(appFilter: app.localizedName).first(where: { $0.pid == app.processIdentifier })?.bounds
+        let winBounds = Windows.listVisible(appFilter: app.localizedName, includeOtherSpaces: true)
+            .first(where: { $0.pid == app.processIdentifier })?.bounds
             ?? CGDisplayBounds(CGMainDisplayID())
         let mapping = CaptureMapping(
             originX: Double(winBounds.origin.x),
@@ -258,6 +274,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
         storeCache(
             mapping: mapping,
             appName: app.localizedName,
+            pid: app.processIdentifier,
             windowID: nil,
             indexed: indexed,
             rawEntries: rawEntries
@@ -307,6 +324,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             storeCache(
                 mapping: captured.mapping,
                 appName: captured.appName,
+                pid: pid,
                 windowID: captured.windowID,
                 indexed: indexed,
                 rawEntries: rawEntries
@@ -315,6 +333,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             storeCache(
                 mapping: captured.mapping,
                 appName: captured.appName,
+                pid: captured.pid,
                 windowID: captured.windowID,
                 indexed: [],
                 rawEntries: []
@@ -362,17 +381,23 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             throw NSError(domain: "MacUse", code: 10, userInfo: [NSLocalizedDescriptionKey: "'actions' must be a non-empty array"])
         }
         let steps = try rawActions.map { try ActionStep.parse($0) }
+        let background = args["background"]?.boolValue ?? true
+        var activeAppName: String? = args["app"]?.stringValue ?? currentAppName()
+        var activePID: pid_t? = (args["app"]?.stringValue.flatMap { Windows.findRunningApp(named: $0)?.processIdentifier }) ?? currentPID()
+
         var logLines: [String] = []
-        var focusedAppName: String? = nil
 
         for step in steps {
             switch step {
             case .focusApp(let name):
+                VirtualCursorOverlay.shared.pulse(label: "Focus \(name)")
                 let resolved = try await Windows.focusOrLaunch(appName: name)
-                focusedAppName = resolved
+                activeAppName = resolved
+                activePID = Windows.findRunningApp(named: resolved)?.processIdentifier
                 logLines.append("focus_app \(ElementFormat.quote(resolved)) -> ok")
 
             case .openURL(let url):
+                VirtualCursorOverlay.shared.pulse(label: "Open URL")
                 try Windows.openURL(url)
                 logLines.append("open_url \(ElementFormat.quote(url)) -> ok")
 
@@ -383,46 +408,121 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                 logLines.append("wait \(ms)ms -> ok")
 
             case .hotkey(let combo, let raw):
-                try InputExecutor.postHotkey(combo)
-                logLines.append("hotkey \(raw) -> ok")
+                VirtualCursorOverlay.shared.pulse(label: "Key \(raw)")
+                if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
+                    try InputExecutor.postHotkeyToPID(pid, combo: combo)
+                    logLines.append("hotkey \(raw) -> ok via pid-event")
+                } else {
+                    try InputExecutor.postHotkey(combo)
+                    logLines.append("hotkey \(raw) -> ok via cgevent")
+                }
 
             case .type(let text, let elementID, let submit):
+                let label = "Typing \(text.prefix(18))"
                 if let eid = elementID {
                     let cached = try lookupElement(eid)
+                    activePID = cached.pid
+                    if let app = cached.appName { activeAppName = app }
+                    let pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
+                    VirtualCursorOverlay.shared.move(to: pt, label: label, clickRipple: true)
+
+                    if background && Windows.frontmostApp?.processIdentifier != cached.pid {
+                        // Try direct AX value write first (zero focus stealing).
+                        if !text.contains("\n"), Accessibility.setTextValue(cached.handle, text: text) {
+                            if submit {
+                                try? await Task.sleep(nanoseconds: 50_000_000)
+                                try InputExecutor.postHotkeyToPID(cached.pid, combo: KeyCombo(keyCode: 0x24))
+                            }
+                            logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via ax-value")
+                            continue
+                        }
+                        // Fallback in background: focus AX element + click PID + type to PID.
+                        _ = Accessibility.focus(cached.handle)
+                        try InputExecutor.postMouseClickToPID(cached.pid, at: pt, button: .left, count: 1)
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                        try InputExecutor.postUnicodeTextToPID(cached.pid, text: text)
+                        if submit {
+                            try? await Task.sleep(nanoseconds: 40_000_000)
+                            try InputExecutor.postHotkeyToPID(cached.pid, combo: KeyCombo(keyCode: 0x24))
+                        }
+                        logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via pid-event")
+                        continue
+                    }
+
+                    // Foreground path
                     if let app = cached.appName, Windows.frontmostApp?.processIdentifier != cached.pid {
                         _ = try? await Windows.focusOrLaunch(appName: app)
                     }
                     _ = Accessibility.focus(cached.handle)
-                    let pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
                     try InputExecutor.postMouseClick(at: pt, button: .left, count: 1)
                     try? await Task.sleep(nanoseconds: 60_000_000)
+                    try InputExecutor.postUnicodeText(text)
+                    if submit {
+                        try? await Task.sleep(nanoseconds: 40_000_000)
+                        try InputExecutor.postHotkey(KeyCombo(keyCode: 0x24))
+                    }
+                    logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via cgevent")
+                } else {
+                    VirtualCursorOverlay.shared.pulse(label: label)
+                    if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
+                        try InputExecutor.postUnicodeTextToPID(pid, text: text)
+                        if submit {
+                            try? await Task.sleep(nanoseconds: 40_000_000)
+                            try InputExecutor.postHotkeyToPID(pid, combo: KeyCombo(keyCode: 0x24))
+                        }
+                        logLines.append("type \(text.count) chars\(submit ? " + return" : "") -> ok via pid-event")
+                    } else {
+                        try InputExecutor.postUnicodeText(text)
+                        if submit {
+                            try? await Task.sleep(nanoseconds: 40_000_000)
+                            try InputExecutor.postHotkey(KeyCombo(keyCode: 0x24))
+                        }
+                        logLines.append("type \(text.count) chars\(submit ? " + return" : "") -> ok via cgevent")
+                    }
                 }
-                try InputExecutor.postUnicodeText(text)
-                if submit {
-                    try? await Task.sleep(nanoseconds: 40_000_000)
-                    try InputExecutor.postHotkey(KeyCombo(keyCode: 0x24))
-                }
-                logLines.append("type \(text.count) chars\(submit ? " + return" : "") -> ok")
 
             case .click(let elementID, let x, let y, let button, let count):
                 if let eid = elementID {
                     let cached = try lookupElement(eid)
-                    // Fast path: direct AX press/select on the cached AXUIElement!
-                    // Works instantaneously even if the target window is behind another app.
+                    activePID = cached.pid
+                    if let app = cached.appName { activeAppName = app }
+                    let pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
+                    let targetName = cached.indexed.name ?? cached.indexed.shortRole
+                    VirtualCursorOverlay.shared.move(to: pt, label: "Click \(targetName)", clickRipple: true)
+
+                    // Fast path: direct AX press/select works instantaneously in background without moving real mouse.
                     if button == .left && count == 1,
                        let via = Accessibility.press(cached.handle, subrole: cached.indexed.subrole) {
-                        logLines.append("click #\(eid) (\(cached.indexed.name ?? cached.indexed.shortRole)) -> ok via \(via)")
+                        logLines.append("click #\(eid) (\(targetName)) -> ok via \(via)")
                         continue
                     }
-                    // Fallback: bring target app forward so CGEvent hits the intended window, then click.
+
+                    if background && Windows.frontmostApp?.processIdentifier != cached.pid {
+                        try InputExecutor.postMouseClickToPID(cached.pid, at: pt, button: button, count: count)
+                        logLines.append("click #\(eid) (\(targetName)) -> ok via pid-event")
+                        continue
+                    }
+
                     if let app = cached.appName, Windows.frontmostApp?.processIdentifier != cached.pid {
                         _ = try? await Windows.focusOrLaunch(appName: app)
                     }
-                    let pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
                     try InputExecutor.postMouseClick(at: pt, button: button, count: count)
                     logLines.append("click #\(eid) @\(Int(pt.x)),\(Int(pt.y)) -> ok via cgevent")
                 } else if let x, let y {
                     let pt = try toGlobalPoint(imageX: x, imageY: y)
+                    VirtualCursorOverlay.shared.move(to: pt, label: "Click \(Int(x)),\(Int(y))", clickRipple: true)
+
+                    if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
+                        if button == .left && count == 1,
+                           let via = Accessibility.pressAtPosition(pid: pid, globalX: Double(pt.x), globalY: Double(pt.y)) {
+                            logLines.append("click \(Int(x)),\(Int(y)) -> ok via \(via):hit")
+                            continue
+                        }
+                        try InputExecutor.postMouseClickToPID(pid, at: pt, button: button, count: count)
+                        logLines.append("click \(Int(x)),\(Int(y)) -> ok via pid-event")
+                        continue
+                    }
+
                     try InputExecutor.postMouseClick(at: pt, button: button, count: count)
                     logLines.append("click \(Int(x)),\(Int(y)) -> ok via cgevent")
                 }
@@ -437,34 +537,50 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                 } else {
                     continue
                 }
-                try InputExecutor.postMouseMove(to: pt)
+                VirtualCursorOverlay.shared.move(to: pt, label: "Move", clickRipple: false)
+                if !background {
+                    try InputExecutor.postMouseMove(to: pt)
+                }
                 logLines.append("move -> ok")
 
             case .drag(let x1, let y1, let x2, let y2):
                 let p1 = try toGlobalPoint(imageX: x1, imageY: y1)
                 let p2 = try toGlobalPoint(imageX: x2, imageY: y2)
+                VirtualCursorOverlay.shared.move(to: p1, label: "Drag", clickRipple: true)
                 try InputExecutor.postDrag(from: p1, to: p2)
+                VirtualCursorOverlay.shared.move(to: p2, label: "Drop", clickRipple: false)
                 logLines.append("drag -> ok")
 
             case .scroll(let elementID, let x, let y, let dx, let dy):
                 var pt: CGPoint? = nil
                 if let eid = elementID {
                     let cached = try lookupElement(eid)
+                    activePID = cached.pid
                     pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
                 } else if let x, let y {
                     pt = try toGlobalPoint(imageX: x, imageY: y)
                 }
-                try InputExecutor.postScroll(at: pt, dx: dx, dy: dy)
-                logLines.append("scroll (\(dx),\(dy)) -> ok")
+                if let pt {
+                    VirtualCursorOverlay.shared.move(to: pt, label: "Scroll", clickRipple: false)
+                } else {
+                    VirtualCursorOverlay.shared.pulse(label: "Scroll")
+                }
+                if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
+                    try InputExecutor.postScrollToPID(pid, at: pt, dx: dx, dy: dy)
+                    logLines.append("scroll (\(dx),\(dy)) -> ok via pid-event")
+                } else {
+                    try InputExecutor.postScroll(at: pt, dx: dx, dy: dy)
+                    logLines.append("scroll (\(dx),\(dy)) -> ok via cgevent")
+                }
             }
         }
 
         let summary = logLines.joined(separator: "\n")
-        if args["observe_after"]?.boolValue == true {
-            let waitMS = max(50, min(args["wait_ms"]?.intValue ?? 250, 3000))
-            try? await Task.sleep(nanoseconds: UInt64(waitMS) * 1_000_000)
+        let waitMS = max(50, min(args["wait_ms"]?.intValue ?? 200, 3000))
+        let snapshotApp: String? = args["observe_app"]?.stringValue ?? activeAppName
 
-            let snapshotApp: String? = args["observe_app"]?.stringValue ?? focusedAppName ?? currentAppName()
+        if args["observe_after"]?.boolValue == true {
+            try? await Task.sleep(nanoseconds: UInt64(waitMS) * 1_000_000)
             var obsArgs: [String: JSONValue] = [
                 "include_elements": .bool(true),
                 "annotate": .bool(args["annotate"]?.boolValue ?? true),
@@ -484,12 +600,25 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             return MCPToolResult(content: merged, isError: obs.isError)
         }
 
+        if args["read_ui_after"]?.boolValue == true {
+            try? await Task.sleep(nanoseconds: UInt64(waitMS) * 1_000_000)
+            var uiArgs: [String: JSONValue] = [:]
+            if let snapshotApp {
+                uiArgs["app"] = .string(snapshotApp)
+            }
+            let ui = try handleReadUI(uiArgs)
+            if case .text(let uiText) = ui.content.first {
+                return .text("actions:\n\(summary)\n---\n\(uiText)", isError: ui.isError)
+            }
+        }
+
         return .text(summary)
     }
 
     private func storeCache(
         mapping: CaptureMapping,
         appName: String?,
+        pid: pid_t?,
         windowID: CGWindowID?,
         indexed: [IndexedUIElement],
         rawEntries: [AXHandleEntry]
@@ -498,6 +627,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
         defer { lock.unlock() }
         self.lastMapping = mapping
         self.lastAppName = appName
+        self.lastPID = pid
         self.lastWindowID = windowID
         var map: [Int: CachedElement] = [:]
         for item in indexed {
@@ -513,6 +643,12 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return lastAppName
+    }
+
+    private func currentPID() -> pid_t? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastPID
     }
 
     private func lookupElement(_ id: Int) throws -> CachedElement {

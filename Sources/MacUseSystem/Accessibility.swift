@@ -214,4 +214,31 @@ public enum Accessibility {
     public static func focus(_ element: AXUIElement) -> Bool {
         AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
     }
+
+    /// Finds the AXUIElement at `(globalX, globalY)` inside `pid` (even when behind other windows)
+    /// and attempts to press/select it directly without stealing focus.
+    public static func pressAtPosition(pid: pid_t, globalX: Double, globalY: Double) -> String? {
+        guard AXIsProcessTrusted() else { return nil }
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root, 0.15)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(root, Float(globalX), Float(globalY), &hit) == .success,
+              let el = hit
+        else { return nil }
+        return press(el)
+    }
+
+    /// Attempts to write text directly to an AX text field in background mode.
+    /// Returns true only when the attribute write succeeded and the field is not secure.
+    public static func setTextValue(_ element: AXUIElement, text: String) -> Bool {
+        let role = str(element, kAXRoleAttribute) ?? ""
+        let subrole = str(element, kAXSubroleAttribute)
+        if isSecure(role: role, subrole: subrole) { return false }
+        var settable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
+              settable.boolValue
+        else { return false }
+        _ = focus(element)
+        return AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFTypeRef) == .success
+    }
 }

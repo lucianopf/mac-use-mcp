@@ -42,6 +42,30 @@ public enum InputExecutor {
         }
     }
 
+    /// Background mouse click sent directly to `pid` without moving the user's real cursor or stealing focus.
+    public static func postMouseClickToPID(_ pid: pid_t, at point: CGPoint, button: MouseButton = .left, count: Int = 1) throws {
+        guard AXIsProcessTrusted() else {
+            throw NSError(domain: "InputExecutor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Accessibility permission is required."])
+        }
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+        let (downType, upType, cgBtn): (CGEventType, CGEventType, CGMouseButton) = switch button {
+        case .left: (.leftMouseDown, .leftMouseUp, .left)
+        case .right: (.rightMouseDown, .rightMouseUp, .right)
+        case .middle: (.otherMouseDown, .otherMouseUp, .center)
+        }
+        for i in 1...max(1, count) {
+            guard let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: cgBtn),
+                  let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: cgBtn)
+            else { continue }
+            down.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+            up.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+            down.postToPid(pid)
+            usleep(18_000)
+            up.postToPid(pid)
+            if i < count { usleep(35_000) }
+        }
+    }
+
     public static func postMouseMove(to point: CGPoint) throws {
         guard AXIsProcessTrusted() else {
             throw NSError(domain: "InputExecutor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Accessibility permission is required."])
@@ -86,6 +110,17 @@ public enum InputExecutor {
         }
     }
 
+    public static func postScrollToPID(_ pid: pid_t, at point: CGPoint?, dx: Int, dy: Int) throws {
+        guard AXIsProcessTrusted() else {
+            throw NSError(domain: "InputExecutor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Accessibility permission is required."])
+        }
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+        if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0) {
+            if let point { ev.location = point }
+            ev.postToPid(pid)
+        }
+    }
+
     public static func postHotkey(_ combo: KeyCombo) throws {
         guard AXIsProcessTrusted() else {
             throw NSError(domain: "InputExecutor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Accessibility permission is required."])
@@ -105,6 +140,66 @@ public enum InputExecutor {
         down.post(tap: .cghidEventTap)
         usleep(20_000)
         up.post(tap: .cghidEventTap)
+    }
+
+    public static func postHotkeyToPID(_ pid: pid_t, combo: KeyCombo) throws {
+        guard AXIsProcessTrusted() else {
+            throw NSError(domain: "InputExecutor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Accessibility permission is required."])
+        }
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+        var flags: CGEventFlags = []
+        if combo.modifiers.contains(.command) { flags.insert(.maskCommand) }
+        if combo.modifiers.contains(.shift) { flags.insert(.maskShift) }
+        if combo.modifiers.contains(.option) { flags.insert(.maskAlternate) }
+        if combo.modifiers.contains(.control) { flags.insert(.maskControl) }
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: combo.keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: combo.keyCode, keyDown: false)
+        else { return }
+        down.flags = flags
+        up.flags = flags
+        down.postToPid(pid)
+        usleep(20_000)
+        up.postToPid(pid)
+    }
+
+    /// Posts Unicode text directly to `pid` in background mode without stealing foreground focus.
+    public static func postUnicodeTextToPID(_ pid: pid_t, text: String) throws {
+        guard AXIsProcessTrusted() else {
+            throw NSError(domain: "InputExecutor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Accessibility permission is required."])
+        }
+        if Accessibility.isFocusedElementSecure(pid: pid) {
+            throw NSError(
+                domain: "InputExecutor",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Refused to type into a password/secure text field."]
+            )
+        }
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+        let segments = text.split(separator: "\n", omittingEmptySubsequences: false)
+        for (idx, seg) in segments.enumerated() {
+            if !seg.isEmpty {
+                let utf16 = Array(seg.utf16)
+                var offset = 0
+                while offset < utf16.count {
+                    let end = min(offset + 20, utf16.count)
+                    var chunk = Array(utf16[offset..<end])
+                    if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                        down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                        up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                        down.postToPid(pid)
+                        usleep(8_000)
+                        up.postToPid(pid)
+                        usleep(8_000)
+                    }
+                    offset = end
+                }
+            }
+            if idx < segments.count - 1 {
+                try postHotkeyToPID(pid, combo: KeyCombo(keyCode: 0x24))
+                usleep(15_000)
+            }
+        }
     }
 
     /// Posts Unicode text reliably (including accented characters like ç, ã, é).
