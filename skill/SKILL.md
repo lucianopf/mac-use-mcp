@@ -24,15 +24,15 @@ Use the `mac-use` MCP (`list_windows`, `read_ui`, `observe`, `act`) to control m
 
 Heavy top-level models (`Opus`, `Neon`, `Carbon`, or `high`/`xhigh`/`max` reasoning) waste 6-12s per UI turn.
 
-- **If you ARE already a subagent / delegated child, or already running on `haiku` / `low` effort:**
+- **If you ARE already a subagent / delegated child, or already running on `low` effort (`sonnet`/`haiku`):**
   - Do NOT spawn another subagent — execute the **Playbook** below directly.
 - **If you are on Claude (`claude-opus`, `claude-sonnet`) and have native `Agent`:**
-  - **DO NOT** call `mac-use` tools yourself. Use your native fast subagent `Agent` on `haiku` (`run_in_background: false`).
+  - **DO NOT** call `mac-use` tools yourself. Delegate to `claude-sonnet-5-5` with `effort: "low"` via `delegate_task` (or native `Agent` on `sonnet` when settings match) — `sonnet` at `low` effort is as fast as `haiku` (~20–25s) and far more reliable on multi-step/visual UI.
 - **If you are on Antigravity (`gemini-4-neon`, `gemini-4-carbon`) or another provider:**
   - **DO NOT** read `mac-use` schemas or call `mac-use` tools yourself (and do NOT use Antigravity's native `flash` subagent, which lacks MCP tools and runs slower).
   - Call `orchestrator_capabilities` once and `delegate_task` to:
-    1. **Default (text/AX-driven UI):** `providerInstanceId: "claudeAgent"`, `model: "claude-haiku-5-5"`, `options: {"effort": "low"}`.
-    2. **Visual layout / screenshot-heavy UI (e.g. Chrome web app with unlabeled icon buttons):** `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-5"`, `options: {"effort": "low"}`.
+    - **Default:** `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-5"`, `options: {"effort": "low"}`.
+    - **Fallback (if Sonnet unavailable):** `providerInstanceId: "claudeAgent"`, `model: "claude-haiku-5-5"`, `options: {"effort": "low"}`.
   - Pass a short, self-contained brief with target app, exact goal, safety guardrails, and the key playbook rules below.
 
 ## 2. `mac-use` Execution Playbook
