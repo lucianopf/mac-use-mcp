@@ -285,6 +285,21 @@ public enum Accessibility {
         AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
     }
 
+    /// Reads whether a selectable control (tab, radio button, checkbox) is currently selected.
+    /// Returns nil for non-selectable controls.
+    public static func isSelected(_ element: AXUIElement) -> Bool? {
+        if let sel = attr(element, kAXSelectedAttribute) as? Bool {
+            return sel
+        }
+        let role = str(element, kAXRoleAttribute) ?? ""
+        if role == "AXCheckBox" || role == "AXRadioButton" {
+            if let num = attr(element, kAXValueAttribute) as? NSNumber {
+                return num.intValue != 0
+            }
+        }
+        return nil
+    }
+
     /// Finds the AXUIElement at `(globalX, globalY)` inside `pid` (even when behind other windows)
     /// and attempts to press/select it directly without stealing focus.
     public static func pressAtPosition(pid: pid_t, globalX: Double, globalY: Double) -> String? {

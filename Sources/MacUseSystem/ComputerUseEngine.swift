@@ -15,11 +15,16 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
     public static let instructions = """
     Fast native macOS Computer Use MCP (ScreenCaptureKit + Accessibility + CGEvent + virtual cursor overlay).
     Speed & Background Workflow:
-    1. Prefer `read_ui(app=...)` over `observe` whenever UI labels suffice (fast, zero image tokens, works across Spaces/background).
-    2. Use `observe(app=...)` only when you need visual layout; it captures that app's window even in background or other Spaces.
-    3. `act` defaults to `background: true` (uses direct AX press / AX value / PID events without stealing focus or hijacking the real mouse, while animating the virtual cursor).
-    4. Batch steps in a single `act` call (e.g. click + wait + type with submit=true) and prefer `read_ui_after: true` over `observe_after: true` for fast confirmation.
-    5. Only pass `background: false` or call `focus_app` if an app (e.g. an Electron/Canvas widget) ignores background input.
+    1. Prefer `read_ui(app=...)` over `observe` whenever UI labels suffice (fast, zero image tokens, works across Spaces/background via AXMainWindow).
+    2. Use `observe(app=...)` only when you need visual layout. Note: macOS suspends pixel capture for inactive full-screen Spaces (observe falls back to live AX elements there).
+    3. `act` defaults to `background: true` (direct AX press / verified PID input without stealing focus or moving the real mouse, while animating the virtual cursor).
+    4. Always pass `element_id` directly on `type` actions (e.g. `{"action":"type","element_id":49,"text":"hi"}`) — no separate click needed, and it verifies readback before any submit.
+    5. Electron/Chromium notes in background:
+       - If `type(..., submit: true)` reports Return was not confirmed, click the app's Send button directly via `element_id` (`ax-press` works reliably in background).
+       - If a navigation tab/button ignores `ax-press` in background, retry `click` with `"method": "pid"` or fall back to `background: false`.
+       - Avoid global modal hotkeys like `cmd+k` in background if you don't want the target app to self-activate and switch Spaces.
+       - In inactive full-screen Spaces, Chromium/Electron may pause list rendering even after sending; the text field clearing and Send button disabling confirm delivery.
+    6. Batch actions in one `act` call and prefer `read_ui_after: true` over `observe_after: true` for fast confirmation.
     """
 
     private let lock = NSLock()
@@ -115,13 +120,13 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             ),
             MCPToolDefinition(
                 name: "act",
-                description: "Run one or more macOS UI actions in order: click, double_click, right_click, move, drag, scroll, type, hotkey, focus_app, open_url, wait. Defaults to background=true (AX / PID events without stealing focus, showing the virtual cursor). Prefer read_ui_after=true for fast confirmation.",
+                description: "Run one or more macOS UI actions in order: click, double_click, right_click, move, drag, scroll, type, hotkey, focus_app, open_url, wait. Defaults to background=true (AX / PID events without stealing focus, showing the virtual cursor). Pass element_id directly on `type` for verified background input without a separate click. Prefer read_ui_after=true for fast confirmation.",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
                         "actions": .object([
                             "type": .string("array"),
-                            "description": .string("Ordered list of action objects, e.g. [{\"action\":\"click\",\"element_id\":12}, {\"action\":\"type\",\"text\":\"oi\",\"submit\":true}]"),
+                            "description": .string("Ordered list of action objects, e.g. [{\"action\":\"type\",\"element_id\":49,\"text\":\"oi\"}, {\"action\":\"click\",\"element_id\":52}]"),
                             "items": .object([
                                 "type": .string("object"),
                                 "properties": .object([
@@ -134,7 +139,15 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                                             .string("open_url"), .string("wait"),
                                         ]),
                                     ]),
-                                    "element_id": .object(["type": .string("integer")]),
+                                    "element_id": .object([
+                                        "type": .string("integer"),
+                                        "description": .string("Element #N from read_ui/observe. Supported on click, double_click, right_click, move, scroll, AND type (recommended for verified background typing)."),
+                                    ]),
+                                    "method": .object([
+                                        "type": .string("string"),
+                                        "enum": .array([.string("auto"), .string("ax"), .string("pid")]),
+                                        "description": .string("Optional click method in background mode: auto (default: AX press with selection check), ax (AX only), or pid (mouseDown/Up to target PID)."),
+                                    ]),
                                     "x": .object(["type": .string("number")]),
                                     "y": .object(["type": .string("number")]),
                                     "x1": .object(["type": .string("number")]),
@@ -447,9 +460,15 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
 
             case .hotkey(let combo, let raw):
                 VirtualCursorOverlay.shared.pulse(label: "Key \(raw)")
-                if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
+                let beforeFrontPID = Windows.frontmostApp?.processIdentifier
+                if background, let pid = activePID, beforeFrontPID != pid {
                     try InputExecutor.postHotkeyToPID(pid, combo: combo)
-                    logLines.append("hotkey \(raw) -> ok via pid-event")
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    let afterFrontPID = Windows.frontmostApp?.processIdentifier
+                    let focusNote = (afterFrontPID == pid && beforeFrontPID != pid)
+                        ? " (warning: target app self-activated)"
+                        : ""
+                    logLines.append("hotkey \(raw) -> ok via pid-event\(focusNote)")
                 } else {
                     try InputExecutor.postHotkey(combo)
                     logLines.append("hotkey \(raw) -> ok via cgevent")
@@ -510,8 +529,15 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                         if submit {
                             try? await Task.sleep(nanoseconds: 60_000_000)
                             try InputExecutor.postHotkeyToPID(cached.pid, combo: KeyCombo(keyCode: 0x24))
+                            let cleared = await waitForFieldCleared(cached.handle, sentText: text, timeoutMS: 300)
+                            if cleared {
+                                logLines.append("type #\(eid) (\(text.count) chars + return) -> ok via \(via) (verified, submitted)")
+                            } else {
+                                logLines.append("type #\(eid) (\(text.count) chars) -> ok via \(via) (verified), submit via return NOT confirmed (text still in field; click the Send button via element_id instead)")
+                            }
+                        } else {
+                            logLines.append("type #\(eid) (\(text.count) chars) -> ok via \(via) (verified)")
                         }
-                        logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via \(via) (verified)")
                         continue
                     }
 
@@ -537,8 +563,15 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     if submit {
                         try? await Task.sleep(nanoseconds: 50_000_000)
                         try InputExecutor.postHotkey(KeyCombo(keyCode: 0x24))
+                        let cleared = await waitForFieldCleared(cached.handle, sentText: text, timeoutMS: 300)
+                        if cleared {
+                            logLines.append("type #\(eid) (\(text.count) chars + return) -> ok via cgevent (verified, submitted)")
+                        } else {
+                            logLines.append("type #\(eid) (\(text.count) chars) -> ok via cgevent (verified), submit via return NOT confirmed (text still in field; click the Send button via element_id instead)")
+                        }
+                    } else {
+                        logLines.append("type #\(eid) (\(text.count) chars) -> ok via cgevent (verified)")
                     }
-                    logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via cgevent (verified)")
                 } else {
                     VirtualCursorOverlay.shared.pulse(label: label)
                     if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
@@ -602,7 +635,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     }
                 }
 
-            case .click(let elementID, let x, let y, let button, let count):
+            case .click(let elementID, let x, let y, let button, let count, let method):
                 if let eid = elementID {
                     let cached = try lookupElement(eid)
                     activePID = cached.pid
@@ -611,14 +644,35 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     let targetName = cached.indexed.name ?? cached.indexed.shortRole
                     VirtualCursorOverlay.shared.move(to: pt, label: "Click \(targetName)", clickRipple: true)
 
-                    // Fast path: direct AX press/select works instantaneously in background without moving real mouse.
-                    if button == .left && count == 1,
-                       let via = Accessibility.press(cached.handle, subrole: cached.indexed.subrole) {
-                        logLines.append("click #\(eid) (\(targetName)) -> ok via \(via)")
+                    let isBackgroundTarget = background && Windows.frontmostApp?.processIdentifier != cached.pid
+
+                    // Explicit PID click requested in background (useful for Electron/web tabs that ignore AXPress).
+                    if method == .pid && isBackgroundTarget {
+                        try InputExecutor.postMouseClickToPID(cached.pid, at: pt, button: button, count: count)
+                        logLines.append("click #\(eid) (\(targetName)) -> ok via pid-event")
                         continue
                     }
 
-                    if background && Windows.frontmostApp?.processIdentifier != cached.pid {
+                    // Fast path: direct AX press/select works instantaneously in background without moving real mouse.
+                    if method != .pid && button == .left && count == 1 {
+                        let wasSelected = Accessibility.isSelected(cached.handle)
+                        if let via = Accessibility.press(cached.handle, subrole: cached.indexed.subrole) {
+                            // If a tab/radio/checkbox was unselected before AXPress and stayed unselected in background,
+                            // follow up once with a PID mouse click for Electron/Chromium React click handlers.
+                            if method == .auto && isBackgroundTarget && wasSelected == false {
+                                try? await Task.sleep(nanoseconds: 90_000_000)
+                                if Accessibility.isSelected(cached.handle) == false {
+                                    try InputExecutor.postMouseClickToPID(cached.pid, at: pt, button: .left, count: 1)
+                                    logLines.append("click #\(eid) (\(targetName)) -> ok via \(via)+pid-click (selection unchanged after ax)")
+                                    continue
+                                }
+                            }
+                            logLines.append("click #\(eid) (\(targetName)) -> ok via \(via)")
+                            continue
+                        }
+                    }
+
+                    if isBackgroundTarget {
                         try InputExecutor.postMouseClickToPID(cached.pid, at: pt, button: button, count: count)
                         logLines.append("click #\(eid) (\(targetName)) -> ok via pid-event")
                         continue
@@ -634,7 +688,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     VirtualCursorOverlay.shared.move(to: pt, label: "Click \(Int(x)),\(Int(y))", clickRipple: true)
 
                     if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
-                        if button == .left && count == 1,
+                        if method != .pid && button == .left && count == 1,
                            let via = Accessibility.pressAtPosition(pid: pid, globalX: Double(pt.x), globalY: Double(pt.y)) {
                             logLines.append("click \(Int(x)),\(Int(y)) -> ok via \(via):hit")
                             continue
@@ -789,6 +843,26 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             }
             if Date() >= deadline {
                 return (false, changed)
+            }
+        }
+    }
+
+    private func waitForFieldCleared(
+        _ element: AXUIElement,
+        sentText: String,
+        timeoutMS: Int
+    ) async -> Bool {
+        let needle = sentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if needle.isEmpty { return true }
+        let deadline = Date().addingTimeInterval(Double(timeoutMS) / 1000.0)
+        while true {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            let after = (Accessibility.readTextValue(element) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if after.isEmpty || !after.contains(needle) {
+                return true
+            }
+            if Date() >= deadline {
+                return false
             }
         }
     }

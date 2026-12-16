@@ -192,28 +192,33 @@ public enum InputExecutor {
             }
         }
 
-        // Press modifiers explicitly with flagsChanged.
+        // Only emit standalone flagsChanged modifier events for global (foreground) hotkeys.
+        // Posting modifier flagsChanged directly to a background PID can trigger menu-bar/app activation;
+        // attaching `allFlags` to the keyDown event itself is sufficient for PID-targeted events.
         var activeFlags: CGEventFlags = []
-        for (modCode, modFlag) in mods {
-            activeFlags.insert(modFlag)
-            if let ev = CGEvent(keyboardEventSource: src, virtualKey: modCode, keyDown: true) {
-                ev.type = .flagsChanged
-                ev.flags = activeFlags
-                send(ev)
-                usleep(8_000)
+        if targetPID == nil {
+            for (modCode, modFlag) in mods {
+                activeFlags.insert(modFlag)
+                if let ev = CGEvent(keyboardEventSource: src, virtualKey: modCode, keyDown: true) {
+                    ev.type = .flagsChanged
+                    ev.flags = activeFlags
+                    send(ev)
+                    usleep(8_000)
+                }
             }
         }
 
         defer {
-            // Always release modifiers in reverse order and end with empty flags.
-            var remaining = activeFlags
-            for (modCode, modFlag) in mods.reversed() {
-                remaining.remove(modFlag)
-                if let ev = CGEvent(keyboardEventSource: src, virtualKey: modCode, keyDown: false) {
-                    ev.type = .flagsChanged
-                    ev.flags = remaining
-                    send(ev)
-                    usleep(8_000)
+            if targetPID == nil {
+                var remaining = activeFlags
+                for (modCode, modFlag) in mods.reversed() {
+                    remaining.remove(modFlag)
+                    if let ev = CGEvent(keyboardEventSource: src, virtualKey: modCode, keyDown: false) {
+                        ev.type = .flagsChanged
+                        ev.flags = remaining
+                        send(ev)
+                        usleep(8_000)
+                    }
                 }
             }
         }
@@ -223,6 +228,21 @@ public enum InputExecutor {
         else { return }
         down.flags = allFlags
         up.flags = []
+
+        // Electron/Chromium contenteditable fields expect the Unicode character on Return/Tab
+        // events posted to a background PID; otherwise the virtual keycode alone may be ignored.
+        if combo.modifiers.isEmpty {
+            if combo.keyCode == 0x24 { // Return
+                var cr: UniChar = 0x000D
+                down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &cr)
+                up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &cr)
+            } else if combo.keyCode == 0x30 { // Tab
+                var tab: UniChar = 0x0009
+                down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &tab)
+                up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &tab)
+            }
+        }
+
         send(down)
         usleep(20_000)
         send(up)

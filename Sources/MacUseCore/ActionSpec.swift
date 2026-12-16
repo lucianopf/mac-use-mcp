@@ -4,8 +4,12 @@ public enum MouseButton: String, Equatable, Sendable {
     case left, right, middle
 }
 
+public enum ClickMethod: String, Equatable, Sendable {
+    case auto, ax, pid
+}
+
 public enum ActionStep: Equatable, Sendable {
-    case click(elementID: Int?, x: Double?, y: Double?, button: MouseButton, count: Int)
+    case click(elementID: Int?, x: Double?, y: Double?, button: MouseButton, count: Int, method: ClickMethod = .auto)
     case move(elementID: Int?, x: Double?, y: Double?)
     case drag(x1: Double, y1: Double, x2: Double, y2: Double)
     case scroll(elementID: Int?, x: Double?, y: Double?, dx: Int, dy: Int)
@@ -23,6 +27,7 @@ public enum ActionStep: Equatable, Sendable {
         let elID = obj["element_id"]?.intValue ?? obj["id"]?.intValue
         let x = obj["x"]?.doubleValue
         let y = obj["y"]?.doubleValue
+        let clickMethod = ClickMethod(rawValue: obj["method"]?.stringValue?.lowercased() ?? "auto") ?? .auto
 
         switch rawType {
         case "click", "press":
@@ -31,19 +36,19 @@ public enum ActionStep: Equatable, Sendable {
             }
             let btn = MouseButton(rawValue: obj["button"]?.stringValue?.lowercased() ?? "left") ?? .left
             let count = max(1, min(obj["count"]?.intValue ?? 1, 3))
-            return .click(elementID: elID, x: x, y: y, button: btn, count: count)
+            return .click(elementID: elID, x: x, y: y, button: btn, count: count, method: clickMethod)
 
         case "double_click", "doubleclick", "double":
             guard elID != nil || (x != nil && y != nil) else {
                 throw NSError(domain: "ActionSpec", code: 3, userInfo: [NSLocalizedDescriptionKey: "double_click requires element_id or x and y"])
             }
-            return .click(elementID: elID, x: x, y: y, button: .left, count: 2)
+            return .click(elementID: elID, x: x, y: y, button: .left, count: 2, method: clickMethod)
 
         case "right_click", "rightclick":
             guard elID != nil || (x != nil && y != nil) else {
                 throw NSError(domain: "ActionSpec", code: 4, userInfo: [NSLocalizedDescriptionKey: "right_click requires element_id or x and y"])
             }
-            return .click(elementID: elID, x: x, y: y, button: .right, count: 1)
+            return .click(elementID: elID, x: x, y: y, button: .right, count: 1, method: clickMethod)
 
         case "move", "hover":
             guard elID != nil || (x != nil && y != nil) else {

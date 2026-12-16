@@ -62,7 +62,10 @@ struct FakeRouter: MCPToolRouter {
 
 @Test func actionSpecParsesCommonSteps() throws {
     let click = try ActionStep.parse(.object(["action": .string("click"), "element_id": .int(12)]))
-    #expect(click == .click(elementID: 12, x: nil, y: nil, button: .left, count: 1))
+    #expect(click == .click(elementID: 12, x: nil, y: nil, button: .left, count: 1, method: .auto))
+
+    let pidClick = try ActionStep.parse(.object(["action": .string("click"), "element_id": .int(11), "method": .string("pid")]))
+    #expect(pidClick == .click(elementID: 11, x: nil, y: nil, button: .left, count: 1, method: .pid))
 
     let type = try ActionStep.parse(.object(["action": .string("type"), "text": .string("olá"), "submit": .bool(true)]))
     #expect(type == .type(text: "olá", elementID: nil, submit: true))
