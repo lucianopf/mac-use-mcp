@@ -32,6 +32,107 @@ public enum InputExecutor {
         return flags
     }
 
+    /// Current physical cursor position in Quartz global coordinates.
+    public static func currentMouseLocation() -> CGPoint? {
+        CGEvent(source: nil)?.location
+    }
+
+    /// Waits briefly if the user is actively holding a physical mouse button (e.g. dragging/selecting)
+    /// so a peek action never interrupts their gesture.
+    public static func waitUntilMouseReleased(maxWaitMS: Int = 1500) {
+        let deadline = Date().addingTimeInterval(Double(maxWaitMS) / 1000.0)
+        while Date() < deadline {
+            let left = CGEventSource.buttonState(.hidSystemState, button: .left)
+            let right = CGEventSource.buttonState(.hidSystemState, button: .right)
+            if !left && !right { return }
+            usleep(25_000)
+        }
+    }
+
+    /// Restores the physical cursor back to `savedPoint` quietly without generating click events.
+    public static func restoreMouseLocation(_ savedPoint: CGPoint?) {
+        guard let savedPoint else { return }
+        CGWarpMouseCursorPosition(savedPoint)
+        // Re-associate cursor so physical mouse movement remains seamless immediately after warp.
+        CGAssociateMouseAndMouseCursorPosition(boolean_t(1))
+    }
+
+    /// Fast "peek click": waits if the user is clicking/dragging, saves physical mouse + frontmost app,
+    /// performs a real click at `point` (optionally focusing `targetApp` first when occluded),
+    /// and immediately restores both cursor position and previous frontmost app.
+    public static func peekClick(
+        at point: CGPoint,
+        targetApp: NSRunningApplication?,
+        needsFocus: Bool,
+        button: MouseButton = .left,
+        count: Int = 1
+    ) async throws {
+        waitUntilMouseReleased()
+        let savedMouse = currentMouseLocation()
+        let savedFront = Windows.frontmostApp
+
+        if needsFocus, let targetApp, savedFront?.processIdentifier != targetApp.processIdentifier {
+            await MainActor.run {
+                targetApp.unhide()
+                targetApp.activate(options: [.activateAllWindows])
+            }
+            try? await Task.sleep(nanoseconds: 70_000_000)
+        }
+
+        defer {
+            restoreMouseLocation(savedMouse)
+            if let savedFront, let targetApp, savedFront.processIdentifier != targetApp.processIdentifier {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                    savedFront.activate(options: [])
+                }
+            }
+        }
+
+        try postMouseClick(at: point, button: button, count: count)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+    }
+
+    /// Fast "peek type": saves mouse + frontmost app, briefly focuses target app to click & type
+    /// into web/Electron/canvas fields that ignore background keyboard events, and restores focus + cursor.
+    public static func peekType(
+        at point: CGPoint?,
+        targetApp: NSRunningApplication?,
+        text: String,
+        submit: Bool
+    ) async throws {
+        waitUntilMouseReleased()
+        let savedMouse = currentMouseLocation()
+        let savedFront = Windows.frontmostApp
+
+        if let targetApp, savedFront?.processIdentifier != targetApp.processIdentifier {
+            await MainActor.run {
+                targetApp.unhide()
+                targetApp.activate(options: [.activateAllWindows])
+            }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        }
+
+        defer {
+            restoreMouseLocation(savedMouse)
+            if let savedFront, let targetApp, savedFront.processIdentifier != targetApp.processIdentifier {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    savedFront.activate(options: [])
+                }
+            }
+        }
+
+        if let point {
+            try postMouseClick(at: point, button: .left, count: 1)
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+        try postUnicodeText(text)
+        if submit {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            try postHotkey(KeyCombo(keyCode: 0x24))
+        }
+        try? await Task.sleep(nanoseconds: 40_000_000)
+    }
+
     public static func postMouseClick(at point: CGPoint, button: MouseButton = .left, count: Int = 1) throws {
         guard AXIsProcessTrusted() else {
             throw NSError(

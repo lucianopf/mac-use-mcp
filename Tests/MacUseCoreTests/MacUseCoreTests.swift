@@ -67,6 +67,9 @@ struct FakeRouter: MCPToolRouter {
     let targetClick = try ActionStep.parse(.object(["action": .string("click"), "target": .string("Enviar agora?"), "role": .string("button"), "method": .string("pid")]))
     #expect(targetClick == .click(elementID: nil, target: "Enviar agora?", role: "button", x: nil, y: nil, button: .left, count: 1, method: .pid))
 
+    let peekClick = try ActionStep.parse(.object(["action": .string("click"), "element_id": .int(5), "method": .string("peek")]))
+    #expect(peekClick == .click(elementID: 5, target: nil, role: nil, x: nil, y: nil, button: .left, count: 1, method: .peek))
+
     let type = try ActionStep.parse(.object(["action": .string("type"), "target": .string("Enviar mensagem"), "role": .string("text_area"), "text": .string("olá"), "submit": .bool(true)]))
     #expect(type == .type(text: "olá", elementID: nil, target: "Enviar mensagem", role: "text_area", submit: true))
 

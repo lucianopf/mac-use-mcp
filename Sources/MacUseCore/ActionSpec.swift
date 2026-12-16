@@ -5,7 +5,7 @@ public enum MouseButton: String, Equatable, Sendable {
 }
 
 public enum ClickMethod: String, Equatable, Sendable {
-    case auto, ax, pid
+    case auto, ax, pid, peek
 }
 
 public enum ActionStep: Equatable, Sendable {

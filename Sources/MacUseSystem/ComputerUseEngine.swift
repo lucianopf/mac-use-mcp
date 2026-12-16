@@ -31,6 +31,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
 
     private let lock = NSLock()
     private let strictBackground: Bool = ProcessInfo.processInfo.environment["MAC_USE_STRICT_BACKGROUND"] == "1"
+    private let peekFallback: Bool = ProcessInfo.processInfo.environment["MAC_USE_PEEK_FALLBACK"] != "0"
     private var lastMapping: CaptureMapping?
     private var lastAppName: String?
     private var lastPID: pid_t?
@@ -168,8 +169,8 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                                     ]),
                                     "method": .object([
                                         "type": .string("string"),
-                                        "enum": .array([.string("auto"), .string("ax"), .string("pid")]),
-                                        "description": .string("Optional click method in background mode: auto (default: AX press with selection check), ax (AX only), or pid (mouseDown/Up to target PID)."),
+                                        "enum": .array([.string("auto"), .string("ax"), .string("pid"), .string("peek")]),
+                                        "description": .string("Optional click method: auto (AX press -> peek-click with instant mouse/focus restore when on-screen -> pid), ax, pid, or peek."),
                                     ]),
                                     "x": .object(["type": .string("number")]),
                                     "y": .object(["type": .string("number")]),
@@ -589,6 +590,21 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                             }
                         }
 
+                        // 3) If both AX and PID left the field untouched (common for Chrome web inputs)
+                        //    and the window is visible on screen, do a fast peek-type that immediately
+                        //    restores the physical mouse cursor and previous frontmost app.
+                        if enteredVia == nil && !fieldChangedAtAll && !strictBackground && peekFallback,
+                           isWindowOnScreen(pid: cached.pid, windowID: activeWID) {
+                            let targetApp = NSRunningApplication(processIdentifier: cached.pid)
+                            try await InputExecutor.peekType(at: pt, targetApp: targetApp, text: text, submit: false)
+                            let check = await waitForTextEntry(cached.handle, expected: text, before: before, timeoutMS: 450)
+                            if check.verified {
+                                enteredVia = "peek-type"
+                            } else if check.changed {
+                                fieldChangedAtAll = true
+                            }
+                        }
+
                         guard let via = enteredVia else {
                             let detail = fieldChangedAtAll
                                 ? "field changed partially/unexpectedly"
@@ -605,7 +621,12 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
 
                         if submit {
                             try? await Task.sleep(nanoseconds: 60_000_000)
-                            try InputExecutor.postHotkeyToPID(cached.pid, combo: KeyCombo(keyCode: 0x24))
+                            if via == "peek-type" {
+                                let targetApp = NSRunningApplication(processIdentifier: cached.pid)
+                                try await InputExecutor.peekType(at: nil, targetApp: targetApp, text: "", submit: true)
+                            } else {
+                                try InputExecutor.postHotkeyToPID(cached.pid, combo: KeyCombo(keyCode: 0x24))
+                            }
                             let cleared = await waitForFieldCleared(cached.handle, sentText: text, timeoutMS: 300)
                             if cleared {
                                 logLines.append("type #\(eid) (\(text.count) chars + return) -> ok via \(via) (verified, submitted)")
@@ -738,8 +759,17 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                         continue
                     }
 
+                    // Explicit peek-click requested: fast click + immediate mouse/focus restore.
+                    if method == .peek && !strictBackground {
+                        let targetApp = NSRunningApplication(processIdentifier: cached.pid)
+                        let exposed = isPointExposedForPID(cached.pid, point: pt)
+                        try await InputExecutor.peekClick(at: pt, targetApp: targetApp, needsFocus: !exposed, button: button, count: count)
+                        logLines.append("click #\(eid) (\(targetName)) -> ok via peek-click (restored)")
+                        continue
+                    }
+
                     // Fast path: direct AX press/select works instantaneously in background without moving real mouse.
-                    if method != .pid && button == .left && count == 1 {
+                    if method != .pid && method != .peek && button == .left && count == 1 {
                         let wasSelected = Accessibility.isSelected(cached.handle)
                         if let via = Accessibility.press(cached.handle, subrole: cached.indexed.subrole) {
                             // If a tab/radio/checkbox was unselected before AXPress and stayed unselected in background,
@@ -755,6 +785,18 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                             logLines.append("click #\(eid) (\(targetName)) -> ok via \(via)")
                             continue
                         }
+                    }
+
+                    // Smart fallback when AXPress is unavailable (e.g. Chrome web DOM buttons):
+                    // if the window is visible on screen and peekFallback is enabled, perform a ~60ms
+                    // peek-click and immediately restore the physical mouse cursor and previous app.
+                    if isBackgroundTarget && !strictBackground && peekFallback && method != .ax,
+                       isWindowOnScreen(pid: cached.pid, windowID: activeWID) {
+                        let targetApp = NSRunningApplication(processIdentifier: cached.pid)
+                        let exposed = isPointExposedForPID(cached.pid, point: pt)
+                        try await InputExecutor.peekClick(at: pt, targetApp: targetApp, needsFocus: !exposed, button: button, count: count)
+                        logLines.append("click #\(eid) (\(targetName)) -> ok via peek-click (restored)")
+                        continue
                     }
 
                     if isBackgroundTarget {
@@ -774,9 +816,17 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
 
                     if (strictBackground || (background && Windows.frontmostApp?.processIdentifier != activePID)),
                        let pid = activePID ?? Windows.frontmostApp?.processIdentifier {
-                        if method != .pid && button == .left && count == 1,
+                        if method != .pid && method != .peek && button == .left && count == 1,
                            let via = Accessibility.pressAtPosition(pid: pid, globalX: Double(pt.x), globalY: Double(pt.y)) {
                             logLines.append("click \(Int(x)),\(Int(y)) -> ok via \(via):hit")
+                            continue
+                        }
+                        if !strictBackground && (method == .peek || (peekFallback && method != .pid && method != .ax)),
+                           isWindowOnScreen(pid: pid, windowID: activeWID) {
+                            let targetApp = NSRunningApplication(processIdentifier: pid)
+                            let exposed = isPointExposedForPID(pid, point: pt)
+                            try await InputExecutor.peekClick(at: pt, targetApp: targetApp, needsFocus: !exposed, button: button, count: count)
+                            logLines.append("click \(Int(x)),\(Int(y)) -> ok via peek-click (restored)")
                             continue
                         }
                         try InputExecutor.postMouseClickToPID(pid, at: pt, button: button, count: count)
@@ -959,6 +1009,27 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             return (axBounds, windowID)
         }
         return (CGDisplayBounds(CGMainDisplayID()), windowID)
+    }
+
+    private func isWindowOnScreen(pid: pid_t, windowID: CGWindowID?) -> Bool {
+        let onScreen = Windows.listVisible(appFilter: nil, includeOtherSpaces: false)
+            .filter { $0.pid == pid }
+        if let wid = windowID {
+            return onScreen.contains(where: { $0.windowID == wid })
+        }
+        return !onScreen.isEmpty
+    }
+
+    /// True when the topmost visible normal window covering `point` already belongs to `pid`,
+    /// meaning a peek-click can land without even changing app focus/window ordering.
+    private func isPointExposedForPID(_ pid: pid_t, point: CGPoint) -> Bool {
+        let onScreen = Windows.listVisible(appFilter: nil, includeOtherSpaces: false)
+        for w in onScreen {
+            if w.bounds.contains(point) {
+                return w.pid == pid
+            }
+        }
+        return false
     }
 
     private func waitForTextEntry(
