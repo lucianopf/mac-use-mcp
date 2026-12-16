@@ -12,7 +12,7 @@ No API keys. No internal LLM. Zero external dependencies.
 
 <br />
 
-<img src="docs/demo.gif" alt="mac-use-mcp controlling a background Slack window while T3 Code stays focused" width="880" />
+<img src="docs/demo.gif" alt="Real macOS capture of mac-use-mcp automating Calculator and TextEdit in the background while the MCP client stays focused" width="900" />
 
 </div>
 
@@ -55,9 +55,9 @@ Example 1-turn batch:
   "app": "Slack",
   "background": true,
   "actions": [
-    { "type": "type", "target": "Message #deploys", "role": "text_area", "text": "Deploy v0.4 is live!" },
-    { "type": "wait_for", "target": "Send", "role": "button", "timeout_ms": 2000 },
-    { "type": "click", "target": "Send", "role": "button" }
+    { "action": "type", "target": "Message #deploys", "role": "text_area", "text": "Deploy v0.4 is live!" },
+    { "action": "wait_for", "target": "Send", "role": "button", "timeout_ms": 2000 },
+    { "action": "click", "target": "Send", "role": "button" }
   ]
 }
 ```
