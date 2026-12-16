@@ -70,7 +70,7 @@ struct MacUseCLI {
         let engine = ComputerUseEngine()
         let server = MCPServer(
             name: "mac-use-mcp",
-            version: "0.2.2",
+            version: "0.3.0",
             instructions: ComputerUseEngine.instructions,
             router: engine
         )

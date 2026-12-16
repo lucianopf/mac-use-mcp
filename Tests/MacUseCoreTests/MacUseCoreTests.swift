@@ -62,16 +62,35 @@ struct FakeRouter: MCPToolRouter {
 
 @Test func actionSpecParsesCommonSteps() throws {
     let click = try ActionStep.parse(.object(["action": .string("click"), "element_id": .int(12)]))
-    #expect(click == .click(elementID: 12, x: nil, y: nil, button: .left, count: 1, method: .auto))
+    #expect(click == .click(elementID: 12, target: nil, role: nil, x: nil, y: nil, button: .left, count: 1, method: .auto))
 
-    let pidClick = try ActionStep.parse(.object(["action": .string("click"), "element_id": .int(11), "method": .string("pid")]))
-    #expect(pidClick == .click(elementID: 11, x: nil, y: nil, button: .left, count: 1, method: .pid))
+    let targetClick = try ActionStep.parse(.object(["action": .string("click"), "target": .string("Enviar agora?"), "role": .string("button"), "method": .string("pid")]))
+    #expect(targetClick == .click(elementID: nil, target: "Enviar agora?", role: "button", x: nil, y: nil, button: .left, count: 1, method: .pid))
 
-    let type = try ActionStep.parse(.object(["action": .string("type"), "text": .string("olá"), "submit": .bool(true)]))
-    #expect(type == .type(text: "olá", elementID: nil, submit: true))
+    let type = try ActionStep.parse(.object(["action": .string("type"), "target": .string("Enviar mensagem"), "role": .string("text_area"), "text": .string("olá"), "submit": .bool(true)]))
+    #expect(type == .type(text: "olá", elementID: nil, target: "Enviar mensagem", role: "text_area", submit: true))
+
+    let wf = try ActionStep.parse(.object(["action": .string("wait_for"), "target": .string("Enviar agora?"), "timeout_ms": .int(1500)]))
+    #expect(wf == .waitFor(target: "Enviar agora?", role: nil, timeoutMS: 1500, enabledOnly: true))
 
     let focus = try ActionStep.parse(.object(["action": .string("focus_app"), "app": .string("Google Chrome")]))
     #expect(focus == .focusApp(name: "Google Chrome"))
+}
+
+@Test func findMatchRanksExactPrefixSubstringAndRole() {
+    let raw: [RawUIElement] = [
+        RawUIElement(role: "AXStaticText", name: "Enviar agora?", rect: RectInt(x: 10, y: 10, w: 60, h: 20), globalCenterX: 40, globalCenterY: 20),
+        RawUIElement(role: "AXButton", name: "Enviar agora?", enabled: false, rect: RectInt(x: 80, y: 10, w: 60, h: 20), globalCenterX: 110, globalCenterY: 20),
+        RawUIElement(role: "AXButton", name: "Enviar agora?", enabled: true, rect: RectInt(x: 150, y: 10, w: 60, h: 20), globalCenterX: 180, globalCenterY: 20),
+        RawUIElement(role: "AXTextArea", name: "Enviar mensagem para Luciano", rect: RectInt(x: 10, y: 50, w: 200, h: 40), globalCenterX: 110, globalCenterY: 70),
+    ]
+    let indexed = ElementFormat.select(raw, imageW: 1280, imageH: 800, limit: 10)
+    let btn = ElementFormat.findMatch(in: indexed, target: "Enviar agora?", role: "button", enabledOnly: true)
+    #expect(btn?.shortRole == "button" && btn?.enabled == true)
+    let field = ElementFormat.findMatch(in: indexed, target: "enviar mensagem", role: "text_area")
+    #expect(field?.shortRole == "text_area")
+    let missing = ElementFormat.findMatch(in: indexed, target: "inexistente")
+    #expect(missing == nil)
 }
 
 @Test func mcpServerHandlesInitializeToolsListAndCall() async throws {

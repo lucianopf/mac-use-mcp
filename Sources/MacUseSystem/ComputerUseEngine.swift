@@ -15,16 +15,18 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
     public static let instructions = """
     Fast native macOS Computer Use MCP (ScreenCaptureKit + Accessibility + CGEvent + virtual cursor overlay).
     Speed & Background Workflow:
-    1. Prefer `read_ui(app=...)` over `observe` whenever UI labels suffice (fast, zero image tokens, works across Spaces/background via AXMainWindow).
-    2. Use `observe(app=...)` only when you need visual layout. Note: macOS suspends pixel capture for inactive full-screen Spaces (observe falls back to live AX elements there).
-    3. `act` defaults to `background: true` (direct AX press / verified PID input without stealing focus or moving the real mouse, while animating the virtual cursor).
-    4. Always pass `element_id` directly on `type` actions (e.g. `{"action":"type","element_id":49,"text":"hi"}`) — no separate click needed, and it verifies readback before any submit.
-    5. Electron/Chromium notes in background:
-       - If `type(..., submit: true)` reports Return was not confirmed, click the app's Send button directly via `element_id` (`ax-press` works reliably in background).
+    1. FASTEST: pass `"app"` + `"target"` (and optional `"role"`) directly inside `act` to resolve UI elements by label in one call without calling `read_ui` first! Example:
+       `act(app="Telagram", actions=[{"action":"type","target":"Enviar mensagem","role":"text_area","text":"Oi!"}, {"action":"wait_for","target":"Enviar agora?","role":"button"}, {"action":"click","target":"Enviar agora?","role":"button"}])`
+    2. Use `read_ui(app=...)` when you need to discover labels/ids (fast, zero image tokens, works across Spaces/background via AXMainWindow).
+    3. Use `observe(app=...)` only when visual layout matters. macOS suspends pixel capture for inactive full-screen Spaces (observe falls back to live AX elements there).
+    4. `act` defaults to `background: true` (direct AX press / verified PID input without stealing focus or moving the real mouse, while animating the virtual cursor).
+    5. Always pass `element_id` or `target` directly on `type` actions — no separate click needed, and it verifies readback before any submit.
+    6. Electron/Chromium notes in background:
+       - Prefer clicking the Send button via `target`/`element_id` (`ax-press`) if `submit: true` reports Return unconfirmed.
        - If a navigation tab/button ignores `ax-press` in background, retry `click` with `"method": "pid"` or fall back to `background: false`.
-       - Avoid global modal hotkeys like `cmd+k` in background if you don't want the target app to self-activate and switch Spaces.
-       - In inactive full-screen Spaces, Chromium/Electron may pause list rendering even after sending; the text field clearing and Send button disabling confirm delivery.
-    6. Batch actions in one `act` call and prefer `read_ui_after: true` over `observe_after: true` for fast confirmation.
+       - Avoid global modal hotkeys like `cmd+k` in background if you don't want the app to self-activate and switch Spaces.
+       - In inactive full-screen Spaces, Chromium/Electron may freeze list rendering after sending; the input clearing and Send button disabling confirm delivery.
+    7. Batch actions in one `act` call and prefer `read_ui_after: true` over `observe_after: true` for fast confirmation.
     """
 
     private let lock = NSLock()
@@ -120,13 +122,13 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             ),
             MCPToolDefinition(
                 name: "act",
-                description: "Run one or more macOS UI actions in order: click, double_click, right_click, move, drag, scroll, type, hotkey, focus_app, open_url, wait. Defaults to background=true (AX / PID events without stealing focus, showing the virtual cursor). Pass element_id directly on `type` for verified background input without a separate click. Prefer read_ui_after=true for fast confirmation.",
+                description: "Run one or more macOS UI actions in order: click, double_click, right_click, move, drag, scroll, type, hotkey, focus_app, open_url, wait, wait_for. Defaults to background=true (AX / PID events without stealing focus, showing the virtual cursor). Supports `target` text (+ optional `role`) directly on click/type/wait_for to resolve elements in one turn without calling read_ui first!",
                 inputSchema: .object([
                     "type": .string("object"),
                     "properties": .object([
                         "actions": .object([
                             "type": .string("array"),
-                            "description": .string("Ordered list of action objects, e.g. [{\"action\":\"type\",\"element_id\":49,\"text\":\"oi\"}, {\"action\":\"click\",\"element_id\":52}]"),
+                            "description": .string("Ordered list of action objects, e.g. [{\"action\":\"type\",\"target\":\"Enviar mensagem\",\"role\":\"text_area\",\"text\":\"oi\"}, {\"action\":\"wait_for\",\"target\":\"Enviar agora?\"}, {\"action\":\"click\",\"target\":\"Enviar agora?\"}]"),
                             "items": .object([
                                 "type": .string("object"),
                                 "properties": .object([
@@ -136,12 +138,28 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                                             .string("click"), .string("double_click"), .string("right_click"),
                                             .string("move"), .string("drag"), .string("scroll"),
                                             .string("type"), .string("hotkey"), .string("focus_app"),
-                                            .string("open_url"), .string("wait"),
+                                            .string("open_url"), .string("wait"), .string("wait_for"),
                                         ]),
                                     ]),
                                     "element_id": .object([
                                         "type": .string("integer"),
-                                        "description": .string("Element #N from read_ui/observe. Supported on click, double_click, right_click, move, scroll, AND type (recommended for verified background typing)."),
+                                        "description": .string("Element #N from read_ui/observe. Supported on click, double_click, right_click, move, scroll, AND type."),
+                                    ]),
+                                    "target": .object([
+                                        "type": .string("string"),
+                                        "description": .string("Resolve UI element directly by label/title/placeholder text (case-insensitive) without calling read_ui first. Supported on click, type, move, scroll, wait_for."),
+                                    ]),
+                                    "role": .object([
+                                        "type": .string("string"),
+                                        "description": .string("Optional role filter when using `target` (e.g. 'button', 'text_area', 'text_field', 'tab', 'link')."),
+                                    ]),
+                                    "timeout_ms": .object([
+                                        "type": .string("integer"),
+                                        "description": .string("Timeout in ms for `wait_for` (default 2500, max 15000)."),
+                                    ]),
+                                    "enabled_only": .object([
+                                        "type": .string("boolean"),
+                                        "description": .string("For `wait_for`, require the matched element to be enabled (default true)."),
                                     ]),
                                     "method": .object([
                                         "type": .string("string"),
@@ -458,6 +476,19 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                 }
                 logLines.append("wait \(ms)ms -> ok")
 
+            case .waitFor(let target, let role, let timeoutMS, let enabledOnly):
+                let matched = try await waitForElement(
+                    appName: activeAppName,
+                    pid: activePID,
+                    target: target,
+                    role: role,
+                    timeoutMS: timeoutMS,
+                    enabledOnly: enabledOnly
+                )
+                activePID = matched.pid
+                if let app = matched.appName { activeAppName = app }
+                logLines.append("wait_for \(ElementFormat.quote(target)) -> found #\(matched.indexed.id) \(matched.indexed.shortRole)")
+
             case .hotkey(let combo, let raw):
                 VirtualCursorOverlay.shared.pulse(label: "Key \(raw)")
                 let beforeFrontPID = Windows.frontmostApp?.processIdentifier
@@ -474,10 +505,18 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     logLines.append("hotkey \(raw) -> ok via cgevent")
                 }
 
-            case .type(let text, let elementID, let submit):
+            case .type(let text, let elementID, let target, let role, let submit):
                 let label = "Typing \(text.prefix(18))"
-                if let eid = elementID {
-                    let cached = try lookupElement(eid)
+                if elementID != nil || target != nil {
+                    let cached = try resolveTargetElement(
+                        elementID: elementID,
+                        target: target,
+                        role: role,
+                        appName: activeAppName,
+                        pid: activePID,
+                        enabledOnly: false
+                    )
+                    let eid = cached.indexed.id
                     activePID = cached.pid
                     if let app = cached.appName { activeAppName = app }
                     let pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
@@ -635,9 +674,17 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     }
                 }
 
-            case .click(let elementID, let x, let y, let button, let count, let method):
-                if let eid = elementID {
-                    let cached = try lookupElement(eid)
+            case .click(let elementID, let target, let role, let x, let y, let button, let count, let method):
+                if elementID != nil || target != nil {
+                    let cached = try resolveTargetElement(
+                        elementID: elementID,
+                        target: target,
+                        role: role,
+                        appName: activeAppName,
+                        pid: activePID,
+                        enabledOnly: false
+                    )
+                    let eid = cached.indexed.id
                     activePID = cached.pid
                     if let app = cached.appName { activeAppName = app }
                     let pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
@@ -702,10 +749,17 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     logLines.append("click \(Int(x)),\(Int(y)) -> ok via cgevent")
                 }
 
-            case .move(let elementID, let x, let y):
+            case .move(let elementID, let target, let role, let x, let y):
                 let pt: CGPoint
-                if let eid = elementID {
-                    let cached = try lookupElement(eid)
+                if elementID != nil || target != nil {
+                    let cached = try resolveTargetElement(
+                        elementID: elementID,
+                        target: target,
+                        role: role,
+                        appName: activeAppName,
+                        pid: activePID,
+                        enabledOnly: false
+                    )
                     pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
                 } else if let x, let y {
                     pt = try toGlobalPoint(imageX: x, imageY: y)
@@ -726,10 +780,17 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                 VirtualCursorOverlay.shared.move(to: p2, label: "Drop", clickRipple: false)
                 logLines.append("drag -> ok")
 
-            case .scroll(let elementID, let x, let y, let dx, let dy):
+            case .scroll(let elementID, let target, let role, let x, let y, let dx, let dy):
                 var pt: CGPoint? = nil
-                if let eid = elementID {
-                    let cached = try lookupElement(eid)
+                if elementID != nil || target != nil {
+                    let cached = try resolveTargetElement(
+                        elementID: elementID,
+                        target: target,
+                        role: role,
+                        appName: activeAppName,
+                        pid: activePID,
+                        enabledOnly: false
+                    )
                     activePID = cached.pid
                     pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
                 } else if let x, let y {
@@ -864,6 +925,116 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             if Date() >= deadline {
                 return false
             }
+        }
+    }
+
+    private func refreshAXCache(appName: String?, pid: pid_t?) throws -> [CachedElement] {
+        guard AXIsProcessTrusted() else {
+            throw NSError(domain: "MacUse", code: 1, userInfo: [NSLocalizedDescriptionKey: "Accessibility permission is required."])
+        }
+        let running: NSRunningApplication?
+        if let appName, !appName.trimmingCharacters(in: .whitespaces).isEmpty {
+            running = Windows.findRunningApp(named: appName)
+        } else if let pid {
+            running = NSRunningApplication(processIdentifier: pid)
+        } else {
+            running = Windows.frontmostApp
+        }
+        guard let app = running else {
+            throw NSError(domain: "MacUse", code: 2, userInfo: [NSLocalizedDescriptionKey: "Target app not running: \(appName ?? "frontmost")"])
+        }
+        let winBounds = Windows.listVisible(appFilter: app.localizedName, includeOtherSpaces: true)
+            .first(where: { $0.pid == app.processIdentifier })?.bounds
+            ?? Accessibility.primaryWindowBounds(pid: app.processIdentifier)
+            ?? CGDisplayBounds(CGMainDisplayID())
+        let mapping = CaptureMapping(
+            originX: Double(winBounds.origin.x),
+            originY: Double(winBounds.origin.y),
+            widthPt: Double(winBounds.width),
+            heightPt: Double(winBounds.height),
+            imageW: max(1, Int(winBounds.width.rounded())),
+            imageH: max(1, Int(winBounds.height.rounded()))
+        )
+        let rawEntries = Accessibility.collect(pid: app.processIdentifier, mapping: mapping)
+        let indexed = ElementFormat.select(rawEntries.map(\.raw), imageW: mapping.imageW, imageH: mapping.imageH, limit: 250)
+        storeCache(mapping: mapping, appName: app.localizedName, pid: app.processIdentifier, windowID: nil, indexed: indexed, rawEntries: rawEntries)
+        lock.lock()
+        let values = Array(elementCache.values).sorted { $0.indexed.id < $1.indexed.id }
+        lock.unlock()
+        return values
+    }
+
+    private func resolveTargetElement(
+        elementID: Int?,
+        target: String?,
+        role: String?,
+        appName: String?,
+        pid: pid_t?,
+        enabledOnly: Bool
+    ) throws -> CachedElement {
+        if let eid = elementID {
+            return try lookupElement(eid)
+        }
+        guard let target else {
+            throw NSError(domain: "MacUse", code: 11, userInfo: [NSLocalizedDescriptionKey: "Missing element_id or target"])
+        }
+        // Check current cache first if it already belongs to the requested app/PID.
+        lock.lock()
+        let cachedValues = Array(elementCache.values).sorted { $0.indexed.id < $1.indexed.id }
+        let cachePID = lastPID
+        lock.unlock()
+
+        let requestedPID = pid ?? appName.flatMap { Windows.findRunningApp(named: $0)?.processIdentifier }
+        if !cachedValues.isEmpty && (requestedPID == nil || requestedPID == cachePID) {
+            if let hit = ElementFormat.findMatch(in: cachedValues.map(\.indexed), target: target, role: role, enabledOnly: enabledOnly),
+               let cached = cachedValues.first(where: { $0.indexed.id == hit.id }) {
+                return cached
+            }
+        }
+        // Refresh live AX tree and resolve.
+        let fresh = try refreshAXCache(appName: appName, pid: requestedPID)
+        if let hit = ElementFormat.findMatch(in: fresh.map(\.indexed), target: target, role: role, enabledOnly: enabledOnly),
+           let cached = fresh.first(where: { $0.indexed.id == hit.id }) {
+            return cached
+        }
+        let roleHint = role.map { " (role: \($0))" } ?? ""
+        throw NSError(
+            domain: "MacUse",
+            code: 13,
+            userInfo: [
+                NSLocalizedDescriptionKey:
+                    "No UI element matching target \(ElementFormat.quote(target))\(roleHint) found in \(appName ?? "frontmost app"). Call read_ui(app=...) to inspect available labels.",
+            ]
+        )
+    }
+
+    private func waitForElement(
+        appName: String?,
+        pid: pid_t?,
+        target: String,
+        role: String?,
+        timeoutMS: Int,
+        enabledOnly: Bool
+    ) async throws -> CachedElement {
+        let deadline = Date().addingTimeInterval(Double(timeoutMS) / 1000.0)
+        while true {
+            let fresh = try refreshAXCache(appName: appName, pid: pid)
+            if let hit = ElementFormat.findMatch(in: fresh.map(\.indexed), target: target, role: role, enabledOnly: enabledOnly),
+               let cached = fresh.first(where: { $0.indexed.id == hit.id }) {
+                return cached
+            }
+            if Date() >= deadline {
+                let roleHint = role.map { " (role: \($0))" } ?? ""
+                throw NSError(
+                    domain: "MacUse",
+                    code: 14,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "Timed out after \(timeoutMS)ms waiting for \(ElementFormat.quote(target))\(roleHint)\(enabledOnly ? " (enabled)" : "").",
+                    ]
+                )
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
         }
     }
 

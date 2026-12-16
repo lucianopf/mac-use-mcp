@@ -275,4 +275,49 @@ public enum ElementFormat {
         }
         return afterTrim != beforeTrim
     }
+
+    /// Finds the best matching element for a text `target` and optional `role` filter.
+    /// Ranking: exact name > prefix name > substring name > substring value; enabled and interactive preferred.
+    public static func findMatch(
+        in elements: [IndexedUIElement],
+        target: String,
+        role: String? = nil,
+        enabledOnly: Bool = false
+    ) -> IndexedUIElement? {
+        let needle = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return nil }
+        let roleNeedle = role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var best: (score: (Int, Int, Int, Int, Int), el: IndexedUIElement)? = nil
+        for (idx, el) in elements.enumerated() {
+            if enabledOnly && !el.enabled { continue }
+            if let roleNeedle, !roleNeedle.isEmpty {
+                let sRole = el.shortRole.lowercased()
+                let rRole = el.rawRole.lowercased()
+                if sRole != roleNeedle && rRole != roleNeedle && !sRole.contains(roleNeedle) {
+                    continue
+                }
+            }
+            let name = (el.name ?? "").lowercased()
+            let val = (el.value ?? "").lowercased()
+            let matchRank: Int
+            if name == needle { matchRank = 0 }
+            else if name.hasPrefix(needle) { matchRank = 1 }
+            else if name.contains(needle) { matchRank = 2 }
+            else if val.contains(needle) { matchRank = 3 }
+            else { continue }
+
+            let score = (
+                matchRank,
+                el.enabled ? 0 : 1,
+                el.layer != nil ? 0 : 1,
+                interactiveRoles.contains(el.rawRole) || el.subrole == "AXTabButton" ? 0 : 1,
+                idx
+            )
+            if best == nil || score < best!.score {
+                best = (score, el)
+            }
+        }
+        return best?.el
+    }
 }
