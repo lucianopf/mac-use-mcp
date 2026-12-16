@@ -39,7 +39,7 @@ public enum Accessibility {
         return s
     }
 
-    private static func frame(of el: AXUIElement) -> CGRect? {
+    public static func frame(of el: AXUIElement) -> CGRect? {
         guard let posVal = attr(el, kAXPositionAttribute),
               let sizeVal = attr(el, kAXSizeAttribute),
               CFGetTypeID(posVal) == AXValueGetTypeID(),
@@ -62,20 +62,92 @@ public enum Accessibility {
         return nil
     }
 
-    public static func isFocusedElementSecure(pid: pid_t?) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
-        let root: AXUIElement
-        if let pid {
-            root = AXUIElementCreateApplication(pid)
-        } else {
-            root = AXUIElementCreateSystemWide()
+    /// Returns all unique AX windows for `pid`, falling back to `AXMainWindow` and
+    /// `AXFocusedWindow` because macOS often returns an empty `AXWindows` array for apps
+    /// living on another Space.
+    public static func appWindows(of root: AXUIElement) -> [AXUIElement] {
+        var windows = (attr(root, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        func appendUnique(_ candidate: AXUIElement) {
+            if !windows.contains(where: { CFEqual($0, candidate) }) {
+                windows.append(candidate)
+            }
         }
+        if let mainWin = attr(root, kAXMainWindowAttribute), CFGetTypeID(mainWin) == AXUIElementGetTypeID() {
+            appendUnique(mainWin as! AXUIElement)
+        }
+        if let focusedWin = attr(root, kAXFocusedWindowAttribute), CFGetTypeID(focusedWin) == AXUIElementGetTypeID() {
+            appendUnique(focusedWin as! AXUIElement)
+        }
+        return windows
+    }
+
+    /// Returns the primary AX window frame of `pid`, useful when `CGWindowList` has no bounds.
+    public static func primaryWindowBounds(pid: pid_t) -> CGRect? {
+        guard AXIsProcessTrusted() else { return nil }
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root, 0.15)
+        for win in appWindows(of: root) {
+            if let rect = frame(of: win), rect.width >= 50, rect.height >= 50 {
+                return rect
+            }
+        }
+        return nil
+    }
+
+    public static func focusedElement(pid: pid_t?) -> AXUIElement? {
+        guard AXIsProcessTrusted() else { return nil }
+        let root = pid.map { AXUIElementCreateApplication($0) } ?? AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(root, 0.1)
-        guard let focused = attr(root, kAXFocusedUIElementAttribute) else { return false }
-        let el = focused as! AXUIElement
+        guard let focused = attr(root, kAXFocusedUIElementAttribute),
+              CFGetTypeID(focused) == AXUIElementGetTypeID()
+        else { return nil }
+        return (focused as! AXUIElement)
+    }
+
+    public static func isFocusedElementSecure(pid: pid_t?) -> Bool {
+        guard let el = focusedElement(pid: pid) else { return false }
         let role = str(el, kAXRoleAttribute) ?? ""
         let subrole = str(el, kAXSubroleAttribute)
         return isSecure(role: role, subrole: subrole)
+    }
+
+    /// Reads the current text content of an element safely (never reads secure password fields).
+    /// Handles both native `AXValue` and Electron/Chromium `contenteditable` fields that expose text
+    /// on child `AXStaticText` nodes.
+    public static func readTextValue(_ element: AXUIElement) -> String? {
+        let role = str(element, kAXRoleAttribute) ?? ""
+        let subrole = str(element, kAXSubroleAttribute)
+        if isSecure(role: role, subrole: subrole) { return nil }
+
+        if let raw = attr(element, kAXValueAttribute) as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return raw }
+        }
+
+        // Electron/web contenteditable text areas sometimes keep text in child AXStaticText nodes.
+        var parts: [String] = []
+        var stack: [AXUIElement] = (attr(element, kAXChildrenAttribute) as? [AXUIElement])?.reversed() ?? []
+        var seen = 0
+        while let node = stack.popLast(), seen < 40 {
+            seen += 1
+            let r = str(node, kAXRoleAttribute) ?? ""
+            let sr = str(node, kAXSubroleAttribute)
+            if isSecure(role: r, subrole: sr) { continue }
+            if r == "AXStaticText" {
+                if let v = str(node, kAXValueAttribute) { parts.append(v) }
+                else if let t = str(node, kAXTitleAttribute) { parts.append(t) }
+            }
+            if let kids = attr(node, kAXChildrenAttribute) as? [AXUIElement], !kids.isEmpty {
+                for k in kids.reversed() { stack.append(k) }
+            }
+        }
+        if !parts.isEmpty {
+            return parts.joined(separator: "")
+        }
+        if let raw = attr(element, kAXValueAttribute) as? String {
+            return raw
+        }
+        return nil
     }
 
     /// Walks an app's Accessibility tree and returns elements mapped into `mapping`'s image coordinates.
@@ -83,13 +155,13 @@ public enum Accessibility {
         pid: pid_t,
         mapping: CaptureMapping,
         limit: Int = 300,
-        maxNodes: Int = 3500
+        maxNodes: Int = 4000
     ) -> [AXHandleEntry] {
         guard AXIsProcessTrusted() else { return [] }
         let root = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(root, 0.15)
 
-        let windows = (attr(root, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        let windows = appWindows(of: root)
         var transient: [(AXUIElement, String)] = []
 
         func maybeAddTransient(_ el: AXUIElement) {
@@ -161,8 +233,6 @@ public enum Accessibility {
                 }
             }
 
-            // Don't traverse inside leaf text fields; buttons may still wrap tabs/text in some apps,
-            // so only skip text inputs.
             if !textRoles.contains(role), let children = attr(el, kAXChildrenAttribute) as? [AXUIElement], !children.isEmpty {
                 for child in children.reversed() {
                     stack.append((child, layer, false))
@@ -229,8 +299,8 @@ public enum Accessibility {
     }
 
     /// Attempts to write text directly to an AX text field in background mode.
-    /// Returns true only when the attribute write succeeded and the field is not secure.
-    public static func setTextValue(_ element: AXUIElement, text: String) -> Bool {
+    /// Does NOT claim success unless a subsequent readback confirms the value actually updated.
+    public static func trySetTextValue(_ element: AXUIElement, text: String) -> Bool {
         let role = str(element, kAXRoleAttribute) ?? ""
         let subrole = str(element, kAXSubroleAttribute)
         if isSecure(role: role, subrole: subrole) { return false }

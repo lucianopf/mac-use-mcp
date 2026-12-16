@@ -259,4 +259,20 @@ public enum ElementFormat {
             return s
         }.joined(separator: "\n")
     }
+
+    /// Confirms whether `expected` text actually appeared in a UI text field after typing/setting.
+    /// Returns false whenever `after` is unreadable or did not change to include `expected`.
+    public static func textWasEntered(expected: String, before: String?, after: String?) -> Bool {
+        let needle = expected.trimmingCharacters(in: .whitespacesAndNewlines)
+        if needle.isEmpty { return true }
+        guard let after else { return false }
+        let afterTrim = after.trimmingCharacters(in: .whitespacesAndNewlines)
+        let beforeTrim = (before ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard afterTrim.contains(needle) else { return false }
+        // If the field already contained the exact same text beforehand, require that the length grew.
+        if beforeTrim.contains(needle) {
+            return afterTrim.count >= beforeTrim.count + needle.count
+        }
+        return afterTrim != beforeTrim
+    }
 }

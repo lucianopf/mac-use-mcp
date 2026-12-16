@@ -252,6 +252,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
 
         let winBounds = Windows.listVisible(appFilter: app.localizedName, includeOtherSpaces: true)
             .first(where: { $0.pid == app.processIdentifier })?.bounds
+            ?? Accessibility.primaryWindowBounds(pid: app.processIdentifier)
             ?? CGDisplayBounds(CGMainDisplayID())
         let mapping = CaptureMapping(
             originX: Double(winBounds.origin.x),
@@ -304,11 +305,48 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
             cropRect = RectInt(x: cx, y: cy, w: cw, h: ch)
         }
 
-        let captured = try await ScreenCapture.capture(
-            appName: appName,
-            windowID: windowID,
-            maxEdge: maxEdge
-        )
+        let captured: CapturedScreen
+        do {
+            captured = try await ScreenCapture.capture(
+                appName: appName,
+                windowID: windowID,
+                maxEdge: maxEdge
+            )
+        } catch ScreenCaptureError.inactiveSpaceWindow(let winApp, let wid, let pid, let bounds) {
+            // macOS suspends window pixel buffers for inactive full-screen Spaces,
+            // but Accessibility (AXMainWindow/AXFocusedWindow) remains live.
+            if includeElements, let pid, AXIsProcessTrusted() {
+                let mapping = CaptureMapping(
+                    originX: Double(bounds.origin.x),
+                    originY: Double(bounds.origin.y),
+                    widthPt: Double(bounds.width),
+                    heightPt: Double(bounds.height),
+                    imageW: max(1, Int(bounds.width.rounded())),
+                    imageH: max(1, Int(bounds.height.rounded()))
+                )
+                let rawEntries = Accessibility.collect(pid: pid, mapping: mapping)
+                let indexed = ElementFormat.select(
+                    rawEntries.map(\.raw),
+                    imageW: mapping.imageW,
+                    imageH: mapping.imageH,
+                    limit: maxElements,
+                    filterText: filter
+                )
+                storeCache(
+                    mapping: mapping,
+                    appName: winApp,
+                    pid: pid,
+                    windowID: wid,
+                    indexed: indexed,
+                    rawEntries: rawEntries
+                )
+                let front = Windows.frontmostApp?.localizedName ?? "unknown"
+                let note = "screenshot: unavailable (wid=\(wid) '\(winApp)' is in an inactive full-screen Space; macOS suspends pixel capture there) | frontmost: \(front) | elements: \(indexed.count)"
+                let elLines = ElementFormat.formatLines(indexed)
+                return .text(elLines.isEmpty ? "\(note)\n(no matching elements)" : "\(note)\n\(elLines)")
+            }
+            throw ScreenCaptureError.inactiveSpaceWindow(appName: winApp, windowID: wid, pid: pid, bounds: bounds)
+        }
 
         var rawEntries: [AXHandleEntry] = []
         var indexed: [IndexedUIElement] = []
@@ -426,26 +464,54 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     let pt = CGPoint(x: cached.indexed.globalCenterX, y: cached.indexed.globalCenterY)
                     VirtualCursorOverlay.shared.move(to: pt, label: label, clickRipple: true)
 
+                    let before = Accessibility.readTextValue(cached.handle)
+
                     if background && Windows.frontmostApp?.processIdentifier != cached.pid {
-                        // Try direct AX value write first (zero focus stealing).
-                        if !text.contains("\n"), Accessibility.setTextValue(cached.handle, text: text) {
-                            if submit {
-                                try? await Task.sleep(nanoseconds: 50_000_000)
-                                try InputExecutor.postHotkeyToPID(cached.pid, combo: KeyCombo(keyCode: 0x24))
+                        var enteredVia: String? = nil
+                        var fieldChangedAtAll = false
+
+                        // 1) Try direct AX value write first (zero focus stealing) and verify readback.
+                        if !text.contains("\n"), Accessibility.trySetTextValue(cached.handle, text: text) {
+                            let check = await waitForTextEntry(cached.handle, expected: text, before: before, timeoutMS: 220)
+                            if check.verified {
+                                enteredVia = "ax-value"
+                            } else if check.changed {
+                                fieldChangedAtAll = true
                             }
-                            logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via ax-value")
-                            continue
                         }
-                        // Fallback in background: focus AX element + click PID + type to PID.
-                        _ = Accessibility.focus(cached.handle)
-                        try InputExecutor.postMouseClickToPID(cached.pid, at: pt, button: .left, count: 1)
-                        try? await Task.sleep(nanoseconds: 50_000_000)
-                        try InputExecutor.postUnicodeTextToPID(cached.pid, text: text)
+
+                        // 2) Only try PID keyboard events if AX write did NOT mutate the field at all
+                        //    (prevents double-typing when an app applies events with a delay).
+                        if enteredVia == nil && !fieldChangedAtAll {
+                            _ = Accessibility.focus(cached.handle)
+                            try InputExecutor.postUnicodeTextToPID(cached.pid, text: text)
+                            let check = await waitForTextEntry(cached.handle, expected: text, before: before, timeoutMS: 450)
+                            if check.verified {
+                                enteredVia = "pid-event"
+                            } else if check.changed {
+                                fieldChangedAtAll = true
+                            }
+                        }
+
+                        guard let via = enteredVia else {
+                            let detail = fieldChangedAtAll
+                                ? "field changed partially/unexpectedly"
+                                : "field value remained unchanged"
+                            throw NSError(
+                                domain: "MacUse",
+                                code: 20,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "Background type into #\(eid) could not be verified (\(detail)). Submit was NOT sent. Do NOT blindly retry (events may arrive late or the app may ignore background keyboard input while in another Space); check the field with read_ui or use background=false.",
+                                ]
+                            )
+                        }
+
                         if submit {
-                            try? await Task.sleep(nanoseconds: 40_000_000)
+                            try? await Task.sleep(nanoseconds: 60_000_000)
                             try InputExecutor.postHotkeyToPID(cached.pid, combo: KeyCombo(keyCode: 0x24))
                         }
-                        logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via pid-event")
+                        logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via \(via) (verified)")
                         continue
                     }
 
@@ -455,29 +521,84 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
                     }
                     _ = Accessibility.focus(cached.handle)
                     try InputExecutor.postMouseClick(at: pt, button: .left, count: 1)
-                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    try? await Task.sleep(nanoseconds: 70_000_000)
                     try InputExecutor.postUnicodeText(text)
+                    let check = await waitForTextEntry(cached.handle, expected: text, before: before, timeoutMS: 450)
+                    guard check.verified else {
+                        throw NSError(
+                            domain: "MacUse",
+                            code: 21,
+                            userInfo: [
+                                NSLocalizedDescriptionKey:
+                                    "Type into #\(eid) could not be verified in the field; submit was NOT sent. Inspect with read_ui before retrying.",
+                            ]
+                        )
+                    }
                     if submit {
-                        try? await Task.sleep(nanoseconds: 40_000_000)
+                        try? await Task.sleep(nanoseconds: 50_000_000)
                         try InputExecutor.postHotkey(KeyCombo(keyCode: 0x24))
                     }
-                    logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via cgevent")
+                    logLines.append("type #\(eid) (\(text.count) chars\(submit ? " + return" : "")) -> ok via cgevent (verified)")
                 } else {
                     VirtualCursorOverlay.shared.pulse(label: label)
                     if background, let pid = activePID, Windows.frontmostApp?.processIdentifier != pid {
+                        let focused = Accessibility.focusedElement(pid: pid)
+                        let before = focused.flatMap { Accessibility.readTextValue($0) }
                         try InputExecutor.postUnicodeTextToPID(pid, text: text)
-                        if submit {
-                            try? await Task.sleep(nanoseconds: 40_000_000)
-                            try InputExecutor.postHotkeyToPID(pid, combo: KeyCombo(keyCode: 0x24))
+                        if let focused {
+                            let check = await waitForTextEntry(focused, expected: text, before: before, timeoutMS: 450)
+                            guard check.verified else {
+                                throw NSError(
+                                    domain: "MacUse",
+                                    code: 22,
+                                    userInfo: [
+                                        NSLocalizedDescriptionKey:
+                                            "Background type without element_id could not be verified (focused field did not receive text). Submit was NOT sent. Pass element_id or use background=false.",
+                                    ]
+                                )
+                            }
+                            if submit {
+                                try? await Task.sleep(nanoseconds: 60_000_000)
+                                try InputExecutor.postHotkeyToPID(pid, combo: KeyCombo(keyCode: 0x24))
+                            }
+                            logLines.append("type \(text.count) chars\(submit ? " + return" : "") -> ok via pid-event (verified)")
+                        } else {
+                            throw NSError(
+                                domain: "MacUse",
+                                code: 23,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey:
+                                        "Background type without element_id could not be verified because no focused AX field was readable in the target app; submit was NOT sent. Pass element_id or use background=false.",
+                                ]
+                            )
                         }
-                        logLines.append("type \(text.count) chars\(submit ? " + return" : "") -> ok via pid-event")
                     } else {
+                        let focused = Accessibility.focusedElement(pid: Windows.frontmostApp?.processIdentifier)
+                        let before = focused.flatMap { Accessibility.readTextValue($0) }
                         try InputExecutor.postUnicodeText(text)
+                        var verifiedNote = ""
+                        if let focused {
+                            let check = await waitForTextEntry(focused, expected: text, before: before, timeoutMS: 400)
+                            if check.verified {
+                                verifiedNote = " (verified)"
+                            } else if submit {
+                                throw NSError(
+                                    domain: "MacUse",
+                                    code: 24,
+                                    userInfo: [
+                                        NSLocalizedDescriptionKey:
+                                            "Typed text could not be verified in the focused field; submit was NOT sent. Inspect with read_ui before retrying.",
+                                    ]
+                                )
+                            } else {
+                                verifiedNote = " (unverified)"
+                            }
+                        }
                         if submit {
-                            try? await Task.sleep(nanoseconds: 40_000_000)
+                            try? await Task.sleep(nanoseconds: 50_000_000)
                             try InputExecutor.postHotkey(KeyCombo(keyCode: 0x24))
                         }
-                        logLines.append("type \(text.count) chars\(submit ? " + return" : "") -> ok via cgevent")
+                        logLines.append("type \(text.count) chars\(submit ? " + return" : "") -> ok via cgevent\(verifiedNote)")
                     }
                 }
 
@@ -649,6 +770,27 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return lastPID
+    }
+
+    private func waitForTextEntry(
+        _ element: AXUIElement,
+        expected: String,
+        before: String?,
+        timeoutMS: Int
+    ) async -> (verified: Bool, changed: Bool) {
+        let deadline = Date().addingTimeInterval(Double(timeoutMS) / 1000.0)
+        var changed = false
+        while true {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            let after = Accessibility.readTextValue(element)
+            if after != before { changed = true }
+            if ElementFormat.textWasEntered(expected: expected, before: before, after: after) {
+                return (true, true)
+            }
+            if Date() >= deadline {
+                return (false, changed)
+            }
+        }
     }
 
     private func lookupElement(_ id: Int) throws -> CachedElement {

@@ -88,3 +88,12 @@ struct FakeRouter: MCPToolRouter {
     let callObj = try dec.decode(JSONValue.self, from: callResp)
     #expect(callObj["result"]?["content"]?.arrayValue?.first?["text"]?.stringValue == "hello")
 }
+
+@Test func textWasEnteredDetectsSuccessAndRejectsFalsePositives() {
+    #expect(ElementFormat.textWasEntered(expected: "oi", before: "", after: "oi"))
+    #expect(ElementFormat.textWasEntered(expected: "oi", before: nil, after: "oi\n"))
+    #expect(!ElementFormat.textWasEntered(expected: "oi", before: "", after: ""))
+    #expect(!ElementFormat.textWasEntered(expected: "oi", before: "", after: nil))
+    #expect(!ElementFormat.textWasEntered(expected: "oi", before: "oi", after: "oi"))
+    #expect(ElementFormat.textWasEntered(expected: "oi", before: "oi", after: "oioi"))
+}

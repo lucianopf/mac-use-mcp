@@ -5,6 +5,17 @@ import MacUseCore
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+public enum ScreenCaptureError: LocalizedError {
+    case inactiveSpaceWindow(appName: String, windowID: CGWindowID, pid: pid_t?, bounds: CGRect)
+
+    public var errorDescription: String? {
+        switch self {
+        case .inactiveSpaceWindow(let app, let wid, _, _):
+            return "Window \(wid) of '\(app)' is in an inactive full-screen Space where macOS suspends window pixel capture. Use read_ui(app=\"\(app)\") for live Accessibility elements, or focus_app if you need pixels."
+        }
+    }
+}
+
 public struct CapturedScreen: Sendable {
     public let image: CGImage
     public let mapping: CaptureMapping
@@ -50,7 +61,20 @@ public enum ScreenCapture {
             cfg.showsCursor = false
             cfg.scalesToFit = true
 
-            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            let cgImage: CGImage
+            do {
+                cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            } catch {
+                if !targetWin.isOnScreen {
+                    throw ScreenCaptureError.inactiveSpaceWindow(
+                        appName: targetWin.owningApplication?.applicationName ?? appName ?? "unknown",
+                        windowID: targetWin.windowID,
+                        pid: targetWin.owningApplication?.processID,
+                        bounds: frame
+                    )
+                }
+                throw error
+            }
             let mapping = CaptureMapping(
                 originX: Double(frame.origin.x),
                 originY: Double(frame.origin.y),
