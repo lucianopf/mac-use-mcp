@@ -4,30 +4,30 @@ description: >-
   Fast native macOS Computer Use via the `mac-use` MCP. Use whenever interacting
   with macOS desktop apps, reading UI elements, clicking, typing, or observing
   windows. Always delegates desktop UI execution from heavy models to a fast
-  low-effort model so actions finish in seconds in background without stealing focus.
+  native Flash/Haiku subagent so actions finish in seconds in background without
+  stealing focus.
 ---
 
 # mac-use (Fast macOS Computer Use)
 
 Use the `mac-use` MCP (`list_windows`, `read_ui`, `observe`, `act`) to control native macOS apps quickly and safely in background mode.
 
-*(For browser-only tasks where `claude-in-chrome` or `preview_*` is available, prefer those over desktop UI automation.)*
+*(For browser-only tasks where `claude-in-chrome` or `preview_*` is available, prefer those over desktop UI automation unless the user explicitly asks to control the desktop app.)*
 
-## 1. MANDATORY: Delegate Desktop UI to a Fast Low-Effort Model
+## 1. MANDATORY: Delegate Desktop UI to a Fast Native Subagent
 
-Heavy models (`Opus`, `Neon`, `Carbon`, or any model with `high`/`xhigh`/`max` reasoning) waste 6-12s per UI turn.
+Heavy top-level models (`Opus`, `Neon`, `Carbon`, or `high`/`xhigh`/`max` reasoning) waste 6-12s per UI turn, and cross-provider `delegate_task` adds extra startup overhead. Use your **native fast subagent** directly:
 
-- **If you are a top-level agent on a heavy/high-effort model:**
-  - **DO NOT** read `mac-use` tool schemas or call `list_windows` / `read_ui` / `observe` / `act` yourself!
-  - **IMMEDIATELY** call `orchestrator_capabilities` (once per thread) and delegate the entire desktop UI task via `delegate_task` to a fast, low-effort model:
-    1. **Default (text/AX-driven UI):** `providerInstanceId: "claudeAgent"`, `model: "claude-haiku-5-5"`, `options: {"effort": "low"}`.
-    2. **Visual layout / screenshot-heavy UI:** `providerInstanceId: "claudeAgent"`, `model: "claude-sonnet-5-5"`, `options: {"effort": "low"}`.
-    3. **Fallback if `claudeAgent` is unavailable:** `providerInstanceId: "antigravity"`, `model: "gemini-4-hydrogen"`, `options: {"thought_level": "low"}`.
-  - Pass a **short, self-contained brief**:
-    - Exact target app, exact goal, exact recipient/safety rules, and note that pre-existing messages in the chat are NOT duplicates of the new request.
-    - Tell the child to complete the whole flow (including verifying the composer cleared) using the **Playbook** below so only 1 delegation is needed.
-- **If you ARE the delegated child (or already running on `haiku` / `low` effort):**
+- **If you ARE already a subagent / child, or already running on `flash` / `hydrogen` / `haiku` / `low` effort:**
   - Do NOT spawn another subagent — execute the **Playbook** below directly.
+- **If you are on Antigravity (e.g. `gemini-4-neon`, `gemini-4-carbon`) and have `invoke_subagent`:**
+  - **DO NOT** read `mac-use` tool schemas, `delegate_task.json`, or call `orchestrator_capabilities`.
+  - **IMMEDIATELY** call `invoke_subagent(TypeName: "self", Role: "Mac UI Operator", Model: "flash", Prompt: ...)` with a short, self-contained brief (target app, exact goal, safety rules, and the key playbook steps below).
+- **If you are on Claude (`claude-opus`, `claude-sonnet`) and have native `Agent`:**
+  - **DO NOT** call `mac-use` tools yourself.
+  - Prefer your native fast subagent `Agent` on `haiku` (`run_in_background: false`) for AX/text-driven tasks (zero cross-provider overhead), OR `delegate_task` to `antigravity` / `gemini-4-hydrogen` (`options: {"thought_level": "low"}`) for vision-heavy screens.
+- **Fallback (other hosts without native fast subagent):**
+  - Call `orchestrator_capabilities` once and `delegate_task` to `antigravity` / `gemini-4-hydrogen` (`options: {"thought_level": "low"}`) or `claudeAgent` / `claude-haiku-5-5` (`options: {"effort": "low"}`).
 
 ## 2. `mac-use` Fast Execution Playbook
 
