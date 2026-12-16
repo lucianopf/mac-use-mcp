@@ -260,20 +260,42 @@ public enum ElementFormat {
         }.joined(separator: "\n")
     }
 
+    /// Strips emoji presentation scalars (which Electron/Slack often convert to inline images
+    /// absent from `AXValue`) while keeping regular text intact.
+    private static func stripEmojis(_ text: String) -> String {
+        let filtered = text.unicodeScalars.filter { scalar in
+            if scalar.value == 0xFE0F || scalar.value == 0x200D { return false }
+            if scalar.properties.isEmojiPresentation { return false }
+            return true
+        }
+        return String(String.UnicodeScalarView(filtered)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Confirms whether `expected` text actually appeared in a UI text field after typing/setting.
     /// Returns false whenever `after` is unreadable or did not change to include `expected`.
+    /// When `expected` mixes regular text and emojis (e.g. `"Alô! 👋"`), accepts the text portion
+    /// if the app converted the emoji into an inline image outside `AXValue`.
     public static func textWasEntered(expected: String, before: String?, after: String?) -> Bool {
         let needle = expected.trimmingCharacters(in: .whitespacesAndNewlines)
         if needle.isEmpty { return true }
         guard let after else { return false }
         let afterTrim = after.trimmingCharacters(in: .whitespacesAndNewlines)
         let beforeTrim = (before ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard afterTrim.contains(needle) else { return false }
-        // If the field already contained the exact same text beforehand, require that the length grew.
-        if beforeTrim.contains(needle) {
-            return afterTrim.count >= beforeTrim.count + needle.count
+
+        func matches(_ target: String) -> Bool {
+            guard !target.isEmpty, afterTrim.contains(target) else { return false }
+            if beforeTrim.contains(target) {
+                return afterTrim.count >= beforeTrim.count + target.count
+            }
+            return afterTrim != beforeTrim
         }
-        return afterTrim != beforeTrim
+
+        if matches(needle) { return true }
+        let plain = stripEmojis(needle)
+        if !plain.isEmpty && plain != needle {
+            return matches(plain)
+        }
+        return false
     }
 
     /// Finds the best matching element for a text `target` and optional `role` filter.

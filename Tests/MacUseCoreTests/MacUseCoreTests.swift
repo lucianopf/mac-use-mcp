@@ -114,6 +114,9 @@ struct FakeRouter: MCPToolRouter {
 @Test func textWasEnteredDetectsSuccessAndRejectsFalsePositives() {
     #expect(ElementFormat.textWasEntered(expected: "oi", before: "", after: "oi"))
     #expect(ElementFormat.textWasEntered(expected: "oi", before: nil, after: "oi\n"))
+    #expect(ElementFormat.textWasEntered(expected: "Alô! 👋", before: "", after: "Alô!"))
+    #expect(!ElementFormat.textWasEntered(expected: "Alô! 👋", before: "", after: ""))
+    #expect(!ElementFormat.textWasEntered(expected: "👋", before: "", after: ""))
     #expect(!ElementFormat.textWasEntered(expected: "oi", before: "", after: ""))
     #expect(!ElementFormat.textWasEntered(expected: "oi", before: "", after: nil))
     #expect(!ElementFormat.textWasEntered(expected: "oi", before: "oi", after: "oi"))
