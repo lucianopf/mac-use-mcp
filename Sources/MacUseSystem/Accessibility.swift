@@ -286,12 +286,15 @@ public enum Accessibility {
     }
 
     /// Reads whether a selectable control (tab, radio button, checkbox) is currently selected.
-    /// Returns nil for non-selectable controls.
+    /// Returns nil for non-selectable controls (like plain AXButton) so click handlers are never double-fired.
     public static func isSelected(_ element: AXUIElement) -> Bool? {
+        let role = str(element, kAXRoleAttribute) ?? ""
+        let subrole = str(element, kAXSubroleAttribute)
+        let isSelectable = role == "AXTab" || role == "AXRadioButton" || role == "AXCheckBox" || subrole == "AXTabButton"
+        guard isSelectable else { return nil }
         if let sel = attr(element, kAXSelectedAttribute) as? Bool {
             return sel
         }
-        let role = str(element, kAXRoleAttribute) ?? ""
         if role == "AXCheckBox" || role == "AXRadioButton" {
             if let num = attr(element, kAXValueAttribute) as? NSNumber {
                 return num.intValue != 0
