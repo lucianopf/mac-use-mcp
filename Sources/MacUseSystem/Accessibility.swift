@@ -1,0 +1,217 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import MacUseCore
+
+public struct AXHandleEntry: @unchecked Sendable {
+    public let element: AXUIElement
+    public let raw: RawUIElement
+    public let pid: pid_t
+}
+
+public enum Accessibility {
+    private static let collectRoles: Set<String> = ElementFormat.interactiveRoles.union([
+        "AXStaticText", "AXImage",
+    ])
+
+    private static let textRoles: Set<String> = [
+        "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
+    ]
+
+    private static let pressRoles: Set<String> = [
+        "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton",
+        "AXPopUpButton", "AXLink", "AXDisclosureTriangle", "AXTab", "AXCell", "AXRow",
+    ]
+
+    public static func isSecure(role: String, subrole: String?) -> Bool {
+        role == "AXSecureTextField" || subrole == "AXSecureTextField"
+    }
+
+    private static func attr(_ el: AXUIElement, _ name: String) -> AnyObject? {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(el, name as CFString, &value)
+        return err == .success ? value : nil
+    }
+
+    private static func str(_ el: AXUIElement, _ name: String) -> String? {
+        guard let s = attr(el, name) as? String, !s.isEmpty else { return nil }
+        return s
+    }
+
+    private static func frame(of el: AXUIElement) -> CGRect? {
+        guard let posVal = attr(el, kAXPositionAttribute),
+              let sizeVal = attr(el, kAXSizeAttribute),
+              CFGetTypeID(posVal) == AXValueGetTypeID(),
+              CFGetTypeID(sizeVal) == AXValueGetTypeID()
+        else { return nil }
+        var pos = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pos),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size),
+              size.width > 1, size.height > 1
+        else { return nil }
+        return CGRect(origin: pos, size: size)
+    }
+
+    private static func layerName(role: String, subrole: String?) -> String? {
+        if role == "AXMenu" { return "menu" }
+        if role == "AXPopover" { return "popover" }
+        if role == "AXSheet" { return "sheet" }
+        if subrole == "AXDialog" || subrole == "AXSystemDialog" { return "dialog" }
+        return nil
+    }
+
+    public static func isFocusedElementSecure(pid: pid_t?) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let root: AXUIElement
+        if let pid {
+            root = AXUIElementCreateApplication(pid)
+        } else {
+            root = AXUIElementCreateSystemWide()
+        }
+        AXUIElementSetMessagingTimeout(root, 0.1)
+        guard let focused = attr(root, kAXFocusedUIElementAttribute) else { return false }
+        let el = focused as! AXUIElement
+        let role = str(el, kAXRoleAttribute) ?? ""
+        let subrole = str(el, kAXSubroleAttribute)
+        return isSecure(role: role, subrole: subrole)
+    }
+
+    /// Walks an app's Accessibility tree and returns elements mapped into `mapping`'s image coordinates.
+    public static func collect(
+        pid: pid_t,
+        mapping: CaptureMapping,
+        limit: Int = 300,
+        maxNodes: Int = 3500
+    ) -> [AXHandleEntry] {
+        guard AXIsProcessTrusted() else { return [] }
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root, 0.15)
+
+        let windows = (attr(root, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+        var transient: [(AXUIElement, String)] = []
+
+        func maybeAddTransient(_ el: AXUIElement) {
+            let role = str(el, kAXRoleAttribute) ?? ""
+            let subrole = str(el, kAXSubroleAttribute)
+            guard let layer = layerName(role: role, subrole: subrole), frame(of: el) != nil else { return }
+            if transient.contains(where: { CFEqual($0.0, el) }) { return }
+            transient.append((el, layer))
+        }
+
+        if let appChildren = attr(root, kAXChildrenAttribute) as? [AXUIElement] {
+            appChildren.forEach(maybeAddTransient)
+        }
+        for w in windows {
+            maybeAddTransient(w)
+            if let wc = attr(w, kAXChildrenAttribute) as? [AXUIElement] {
+                wc.forEach(maybeAddTransient)
+            }
+        }
+
+        var stack: [(el: AXUIElement, layer: String?, isTransientRoot: Bool)] = windows.reversed().map { ($0, nil, false) }
+        // Push transient layers last so LIFO pops them first.
+        stack += transient.reversed().map { ($0.0, $0.1, true) }
+
+        var results: [AXHandleEntry] = []
+        var visited = 0
+
+        while let item = stack.popLast(), visited < maxNodes, results.count < limit {
+            visited += 1
+            let el = item.el
+            if !item.isTransientRoot, transient.contains(where: { CFEqual($0.0, el) }) { continue }
+
+            let role = str(el, kAXRoleAttribute) ?? ""
+            let subrole = str(el, kAXSubroleAttribute)
+            if isSecure(role: role, subrole: subrole) { continue }
+
+            let layer = layerName(role: role, subrole: subrole) ?? item.layer
+
+            if collectRoles.contains(role) || subrole == "AXTabButton",
+               let rectPt = frame(of: el) {
+                let p0 = mapping.toImage(globalX: Double(rectPt.minX), globalY: Double(rectPt.minY))
+                let p1 = mapping.toImage(globalX: Double(rectPt.maxX), globalY: Double(rectPt.maxY))
+                let iw = max(1, p1.x - p0.x)
+                let ih = max(1, p1.y - p0.y)
+                let imgRect = RectInt(x: p0.x, y: p0.y, w: iw, h: ih)
+
+                let title = str(el, kAXTitleAttribute)
+                let desc = str(el, kAXDescriptionAttribute)
+                let placeholder = str(el, "AXPlaceholderValue")
+                let help = str(el, kAXHelpAttribute)
+                let val = str(el, kAXValueAttribute)
+                let bestName = title ?? desc ?? placeholder ?? help
+                let enabled = (attr(el, kAXEnabledAttribute) as? Bool) ?? true
+
+                let isInteractive = pressRoles.contains(role) || textRoles.contains(role) || subrole == "AXTabButton"
+                if bestName != nil || val != nil || isInteractive {
+                    let raw = RawUIElement(
+                        role: role,
+                        subrole: subrole,
+                        name: bestName,
+                        value: val,
+                        layer: layer,
+                        enabled: enabled,
+                        rect: imgRect,
+                        globalCenterX: Double(rectPt.midX),
+                        globalCenterY: Double(rectPt.midY)
+                    )
+                    results.append(AXHandleEntry(element: el, raw: raw, pid: pid))
+                }
+            }
+
+            // Don't traverse inside leaf text fields; buttons may still wrap tabs/text in some apps,
+            // so only skip text inputs.
+            if !textRoles.contains(role), let children = attr(el, kAXChildrenAttribute) as? [AXUIElement], !children.isEmpty {
+                for child in children.reversed() {
+                    stack.append((child, layer, false))
+                }
+            }
+        }
+
+        return results
+    }
+
+    /// Tries to press or select an AXUIElement directly without moving the mouse or stealing focus.
+    /// Returns the action name that succeeded (e.g. "ax-press", "ax-select"), or nil if unsupported.
+    public static func press(_ element: AXUIElement, subrole: String? = nil) -> String? {
+        var cur: AXUIElement? = element
+        for _ in 0..<5 {
+            guard let el = cur else { break }
+            let role = str(el, kAXRoleAttribute) ?? ""
+            let sr = subrole ?? str(el, kAXSubroleAttribute)
+            if isSecure(role: role, subrole: sr) { return nil }
+
+            var actionsRef: CFArray?
+            let actions = (AXUIElementCopyActionNames(el, &actionsRef) == .success ? (actionsRef as? [String]) : nil) ?? []
+
+            if actions.contains(kAXPressAction) {
+                if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
+                    return "ax-press"
+                }
+            }
+            if sr == "AXTabButton" || role == "AXTab" || role == "AXRadioButton" {
+                if AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+                    return "ax-select"
+                }
+            }
+            if actions.contains(kAXConfirmAction) {
+                if AXUIElementPerformAction(el, kAXConfirmAction as CFString) == .success {
+                    return "ax-confirm"
+                }
+            }
+            if let parent = attr(el, kAXParentAttribute) {
+                cur = (parent as! AXUIElement)
+            } else {
+                break
+            }
+        }
+        return nil
+    }
+
+    /// Attempts to focus an AXUIElement directly.
+    public static func focus(_ element: AXUIElement) -> Bool {
+        AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+    }
+}
