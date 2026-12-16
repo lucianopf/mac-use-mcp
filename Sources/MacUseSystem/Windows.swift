@@ -140,7 +140,7 @@ public enum Windows {
         }) {
             return sub
         }
-        // Fuzzy fallback (handles small typos like "Telegram" vs "Telagram").
+        // Fuzzy fallback (handles small 1-2 char typos in app names).
         let scored = apps.compactMap { app -> (NSRunningApplication, Int)? in
             guard let name = app.localizedName?.lowercased(), !name.isEmpty else { return nil }
             let d = editDistance(name, q)

@@ -22,7 +22,7 @@ Zero external dependencies, zero internal LLM calls or API keys — your MCP cli
 ## Quick Install (for devs)
 
 ```bash
-git clone <repo-url> ~/git/mac-use-mcp
+git clone https://github.com/lucianopf/mac-use-mcp.git ~/git/mac-use-mcp
 cd ~/git/mac-use-mcp
 ./scripts/install.sh
 ```

@@ -16,7 +16,7 @@ public final class ComputerUseEngine: MCPToolRouter, @unchecked Sendable {
     Fast native macOS Computer Use MCP (ScreenCaptureKit + Accessibility + CGEvent + virtual cursor overlay).
     Speed & Background Workflow:
     1. FASTEST: pass `"app"` + `"target"` (and optional `"role"`) directly inside `act` to resolve UI elements by label in one call without calling `read_ui` first! Example:
-       `act(app="Telagram", actions=[{"action":"type","target":"Enviar mensagem","role":"text_area","text":"Oi!"}, {"action":"wait_for","target":"Enviar agora?","role":"button"}, {"action":"click","target":"Enviar agora?","role":"button"}])`
+       `act(app="Slack", actions=[{"action":"type","target":"Message","role":"text_area","text":"Hi!"}, {"action":"wait_for","target":"Send","role":"button"}, {"action":"click","target":"Send","role":"button"}])`
     2. Use `read_ui(app=...)` when you need to discover labels/ids (fast, zero image tokens, works across Spaces/background via AXMainWindow).
     3. Use `observe(app=...)` only when visual layout matters. macOS suspends pixel capture for inactive full-screen Spaces (observe falls back to live AX elements there).
     4. `act` defaults to `background: true` (direct AX press / verified PID input without stealing focus or moving the real mouse, while animating the virtual cursor).

@@ -85,12 +85,12 @@ struct FakeRouter: MCPToolRouter {
         RawUIElement(role: "AXStaticText", name: "Enviar agora?", rect: RectInt(x: 10, y: 10, w: 60, h: 20), globalCenterX: 40, globalCenterY: 20),
         RawUIElement(role: "AXButton", name: "Enviar agora?", enabled: false, rect: RectInt(x: 80, y: 10, w: 60, h: 20), globalCenterX: 110, globalCenterY: 20),
         RawUIElement(role: "AXButton", name: "Enviar agora?", enabled: true, rect: RectInt(x: 150, y: 10, w: 60, h: 20), globalCenterX: 180, globalCenterY: 20),
-        RawUIElement(role: "AXTextArea", name: "Enviar mensagem para Luciano", rect: RectInt(x: 10, y: 50, w: 200, h: 40), globalCenterX: 110, globalCenterY: 70),
+        RawUIElement(role: "AXTextArea", name: "Message Alex", rect: RectInt(x: 10, y: 50, w: 200, h: 40), globalCenterX: 110, globalCenterY: 70),
     ]
     let indexed = ElementFormat.select(raw, imageW: 1280, imageH: 800, limit: 10)
     let btn = ElementFormat.findMatch(in: indexed, target: "Enviar agora?", role: "button", enabledOnly: true)
     #expect(btn?.shortRole == "button" && btn?.enabled == true)
-    let field = ElementFormat.findMatch(in: indexed, target: "enviar mensagem", role: "text_area")
+    let field = ElementFormat.findMatch(in: indexed, target: "message alex", role: "text_area")
     #expect(field?.shortRole == "text_area")
     let missing = ElementFormat.findMatch(in: indexed, target: "inexistente")
     #expect(missing == nil)

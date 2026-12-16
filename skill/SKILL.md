@@ -12,7 +12,7 @@ description: >-
 Use the `mac-use` MCP (`list_windows`, `read_ui`, `observe`, `act`) to control macOS apps smoothly with a persistent virtual cursor overlay.
 
 - **How background + peek works automatically (`background: true`):**
-  1. Always tries zero-interference **AX (`AXPress` / `AXSetValue`)** first — never touches your real mouse or focus in native/Electron apps (like Telagram/Slack).
+  1. Always tries zero-interference **AX (`AXPress` / `AXSetValue`)** first — never touches your real mouse or focus in native/Electron apps (like Slack, Finder, Notes).
   2. For elements without `AXPress` on a visible window (like HTML buttons inside Google Chrome), automatically does a **~60ms peek-click / peek-type** (waits if the user is clicking/dragging, clicks/types, and immediately restores the physical mouse cursor and previous frontmost app!).
 
 ## 0. Browser Pages vs Native macOS Apps
@@ -42,19 +42,19 @@ Heavy top-level models (`Opus`, `Neon`, `Carbon`, or `high`/`xhigh`/`max` reason
 3. **Batch actions in 1 `act` call using `target` + `role` + `wait_for`** whenever labels are known — no preliminary `read_ui` needed:
    ```json
    {
-     "app": "Telagram",
+     "app": "Slack",
      "background": true,
      "actions": [
-       {"action": "type", "target": "Enviar mensagem", "role": "text_area", "text": "Alô!"},
-       {"action": "wait_for", "target": "Enviar agora?", "role": "button", "timeout_ms": 1500},
-       {"action": "click", "target": "Enviar agora?", "role": "button"}
+       {"action": "type", "target": "Message", "role": "text_area", "text": "Hello!"},
+       {"action": "wait_for", "target": "Send", "role": "button", "timeout_ms": 1500},
+       {"action": "click", "target": "Send", "role": "button"}
      ]
    }
    ```
 4. **Prefer `read_ui(app=..., filter=...)` over `observe`** (~100ms, zero image tokens, works in inactive full-screen Spaces via `AXMainWindow`). Use `observe` when you need to locate unlabeled icon buttons (like a speech bubble).
 5. **Coordinates:** When using `x, y`, ALWAYS use image pixel coordinates (`0..width`, `0..height`) from the latest `observe` — never global/negative screen coordinates. Prefer `element_id` or `target` over raw pixels.
 6. **Always pass `target` or `element_id` directly on `type`** (no separate click needed; enables automatic readback verification).
-7. **Electron / Chromium background rules (Slack, Telagram, VS Code, Chrome):**
+7. **Electron / Chromium background rules (Slack, VS Code, Chrome):**
    - **Pre-existing history is NOT a duplicate:** older messages already in the chat before this task started do NOT fulfill the user's new request — still send the requested message once.
    - **How to know a send actually succeeded:** a send is ONLY confirmed when the composer `text_area` clears (and the Send button returns to `(disabled)`). Never mistake an older timestamped message for a new send!
    - **Fallback when Send button (`ax-press`) leaves text in composer:** do **one** fallback batch: `click` on the `text_area` + `wait 150` + `hotkey return`, then verify with `read_ui` that the field cleared.
