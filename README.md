@@ -1,25 +1,70 @@
+<div align="center">
+
 # mac-use-mcp
 
-Fast, native Swift MCP server for macOS Computer Use (`ScreenCaptureKit` + `AXUIElement` + `CGEvent`), designed for **T3 Code**, **Claude Code**, and **Antigravity**.
+**Native Swift MCP server for macOS computer use.**
+No API keys. No internal LLM. Zero external dependencies.
 
-Zero external dependencies, zero internal LLM calls or API keys — your MCP client's model is the brain, and `mac-use-mcp` provides ~100–250ms eyes and hands on macOS.
+![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square&logo=apple&logoColor=white)
+![Swift](https://img.shields.io/badge/Swift-Native-F05138?style=flat-square&logo=swift&logoColor=white)
+![MCP](https://img.shields.io/badge/MCP-stdio-10B981?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-374151?style=flat-square)
 
-## Highlights
-- **4 focused MCP tools** (`list_windows`, `read_ui`, `observe`, `act`) with compact 1-line UI listings (`#1 tab "WhatsApp" @145,53`) that never truncate.
-- **Persistent virtual cursor overlay** (`CoreAnimation` / `NSPanel`, click-through) so you always see what the agent is inspecting, clicking, or typing without losing control of your real mouse.
-- **Background-first execution + smart Peek fallback:**
-  - Always attempts zero-interference `AXPress` / `AXSetValue` / `postToPid` first (works even on windows in other Spaces via `AXMainWindow` / `AXFocusedWindow`).
-  - For visible web/canvas elements that don't expose `AXPress` (e.g., HTML buttons inside Chrome), `MAC_USE_PEEK_FALLBACK=1` performs a ~60ms peek-click/type (waiting if you're holding a mouse button) and immediately restores your physical cursor and previous frontmost app.
-  - Set `MAC_USE_STRICT_BACKGROUND=1` if you want to strictly forbid any foreground/mouse fallback.
-- **1-turn batched actions:** `act` supports text `target` + `role` resolution and `wait_for` directly, plus verified text readback before any `submit` (no blind retries or duplicate messages).
-- **Multi-Space & multi-monitor safe:** locks `window_id` across `observe` → `read_ui` → `act` and validates image bounds.
-- **Local privacy & safety:** skips `AXSecureTextField` when reading UI and refuses typing into password fields.
+<br />
 
-## Requirements
-- macOS 14 (Sonoma) or newer
-- Swift Command Line Tools (`xcode-select --install`)
+<img src="docs/demo.gif" alt="mac-use-mcp controlling a background Slack window while T3 Code stays focused" width="880" />
 
-## Quick Install (for devs)
+</div>
+
+---
+
+Your MCP client's model does the reasoning. `mac-use-mcp` exposes macOS `ScreenCaptureKit`, `AXUIElement`, and `CGEvent` over stdio so agents can inspect and control desktop apps in ~100–250 ms without hijacking your focus or cursor.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Client["MCP Client<br/>(T3 Code / Claude Code)"] -- "JSON-RPC stdio" --> Server["mac-use-mcp<br/>(Swift binary)"]
+
+    Server --> Eyes["Inspect<br/>AXUIElement + ScreenCaptureKit"]
+    Server --> Hands["Act (background first)<br/>AXPress · AXSetValue · postToPid"]
+    Server --> Overlay["Virtual Cursor Overlay<br/>Click-through NSPanel"]
+
+    Hands -. "No AXPress on visible web/canvas?" .-> Peek["Peek Fallback (~60 ms)<br/>Click/type + restore cursor & focus"]
+```
+
+- **Background first:** tries `AXPress`, `AXSetValue`, and `postToPid` before touching focus or the mouse. Works across Spaces via `AXMainWindow` / `AXFocusedWindow`.
+- **Automatic peek fallback:** when a visible web or canvas control (such as Chrome DOM buttons) does not expose `AXPress`, `MAC_USE_PEEK_FALLBACK=1` waits if you are holding a mouse button, clicks or types in ~60 ms, and immediately restores your physical cursor and previous frontmost app.
+- **Verified writes:** `type` reads back the field via AX before `submit` fires, avoiding blind retries and duplicate messages.
+- **Always visible:** a click-through CoreAnimation virtual cursor shows what the agent is inspecting, clicking, or typing without moving your real pointer.
+- **Password safe:** `read_ui` skips `AXSecureTextField` and `act` refuses to type into password inputs.
+
+## Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `list_windows` | Lists open windows with PID, `window_id`, bounds, and Space visibility. |
+| `read_ui` | Returns a compact 1-line AX element list (`#1 tab "DMs" @506,104`). Fast path — no screenshot. |
+| `observe` | Captures a window screenshot with Set-of-Mark overlays (`#1`, `#2`, ...) plus its AX element map. |
+| `act` | Runs a batched action sequence (`click`, `type`, `wait_for`, `key`, `hotkey`, `scroll`, `drag`) with text `target` + `role` resolution. |
+
+Example 1-turn batch:
+
+```json
+{
+  "app": "Slack",
+  "background": true,
+  "actions": [
+    { "type": "type", "target": "Message #deploys", "role": "text_area", "text": "Deploy v0.4 is live!" },
+    { "type": "wait_for", "target": "Send", "role": "button", "timeout_ms": 2000 },
+    { "type": "click", "target": "Send", "role": "button" }
+  ]
+}
+```
+
+## Install
+
+Requires **macOS 14+** and Swift Command Line Tools (`xcode-select --install`).
 
 ```bash
 git clone https://github.com/lucianopf/mac-use-mcp.git ~/git/mac-use-mcp
@@ -27,51 +72,57 @@ cd ~/git/mac-use-mcp
 ./scripts/install.sh
 ```
 
-What `install.sh` does:
-1. Builds `mac-use-mcp` in release mode and packages `~/Applications/MacUseMCP.app`.
-2. Signs the app with a **stable local code-signing identity** (`MacUseMCP Local Signing` in its own keychain), so future updates preserve macOS Screen Recording & Accessibility permissions without Gatekeeper warnings.
-3. Installs the global `mac-use` skill (which delegates desktop UI loops to `claude-sonnet-5-5` at `effort: "low"` for ~20s execution) into `~/.agents/skills/mac-use`, `~/.claude/skills/mac-use`, `~/.codex/skills/mac-use`, and `~/.gemini/config/skills/mac-use`.
-4. Checks/requests **Screen Recording** and **Accessibility** permissions.
+`install.sh` builds a release binary, packages `~/Applications/MacUseMCP.app`, signs it with a local persistent identity (so rebuilds keep Screen Recording and Accessibility grants), installs the global `mac-use` skill, and checks macOS permissions.
 
 ### Register in T3 Code
-Ask any T3 Code agent:
-> Add an MCP server named `mac-use` using command `~/Applications/MacUseMCP.app/Contents/MacOS/mac-use-mcp` with env `{"MAC_USE_PEEK_FALLBACK": "1"}`.
 
-*(Or register via `t3_mcp_server_update` with the full expanded path `/Users/<you>/Applications/MacUseMCP.app/Contents/MacOS/mac-use-mcp`.)*
+Add an MCP server named `mac-use`:
 
-### Register in Claude Code CLI
+- **Command:** `~/Applications/MacUseMCP.app/Contents/MacOS/mac-use-mcp`
+- **Env:** `{"MAC_USE_PEEK_FALLBACK": "1"}`
+
+### Register in Claude Code
+
 ```bash
-claude mcp add --transport stdio mac-use -e MAC_USE_PEEK_FALLBACK=1 -- "$HOME/Applications/MacUseMCP.app/Contents/MacOS/mac-use-mcp"
+claude mcp add --transport stdio mac-use \
+  -e MAC_USE_PEEK_FALLBACK=1 \
+  -- "$HOME/Applications/MacUseMCP.app/Contents/MacOS/mac-use-mcp"
 ```
 
-## Environment Variables
-| Variable | Default | Description |
-|---|---|---|
-| `MAC_USE_PEEK_FALLBACK` | `1` | Enable ~60ms peek-click/type with instant mouse & focus restore when `AXPress` is unavailable on visible windows (`0` to disable). |
+## Configuration
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `MAC_USE_PEEK_FALLBACK` | `1` | Enables ~60 ms peek-click/type with cursor and focus restore when `AXPress` is unavailable (`0` disables). |
 | `MAC_USE_STRICT_BACKGROUND` | `0` | Set `1` to hard-block `background: false`, `focus_app`, `drag`, and any physical cursor movement. |
-| `MAC_USE_CURSOR` | `1` | Set `0` to disable the virtual cursor overlay. |
+| `MAC_USE_CURSOR` | `1` | Set `0` to hide the virtual cursor overlay. |
 
-## Development & Tests
+## Development
+
 ```bash
-./scripts/test.sh            # Run Swift unit tests (works with CommandLineTools only)
-./scripts/bundle.sh          # Build release + sign build/MacUseMCP.app
-./scripts/install.sh         # Rebuild & update ~/Applications/MacUseMCP.app + global skill
+./scripts/test.sh            # Run Swift tests (works with CommandLineTools only)
+./scripts/bundle.sh          # Build and sign build/MacUseMCP.app
+./scripts/install.sh         # Rebuild and update ~/Applications/MacUseMCP.app
 ```
 
-For signed & notarized team releases using an Apple Developer ID:
+Sign with an Apple Developer ID for team distribution:
+
 ```bash
 MAC_USE_SIGN_ID="Developer ID Application: Your Org (TEAMID)" ./scripts/bundle.sh
 ```
 
-### CLI Diagnostics
+<details>
+<summary>CLI diagnostics & uninstall</summary>
+
 ```bash
+# Diagnostics
 ~/Applications/MacUseMCP.app/Contents/MacOS/mac-use-mcp --check-permissions
 ~/Applications/MacUseMCP.app/Contents/MacOS/mac-use-mcp --list-windows
 ~/Applications/MacUseMCP.app/Contents/MacOS/mac-use-mcp --demo-cursor
+
+# Uninstall
+./scripts/uninstall.sh                 # Remove app bundle and global skill
+./scripts/uninstall.sh --purge-signing # Also remove local signing keychain
 ```
 
-## Uninstall
-```bash
-./scripts/uninstall.sh                 # Removes ~/Applications/MacUseMCP.app and global skill
-./scripts/uninstall.sh --purge-signing # Also removes the local signing keychain
-```
+</details>
